@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environment
+.venv
+
+# Secrets and local configuration
+.env
+.env.*
+
+# Terraform
+*.tfvars
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform/
