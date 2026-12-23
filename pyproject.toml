@@ -5,6 +5,8 @@ description = "Shared message format and validation for the building telemetry p
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "azure-eventhub>=5.15.1",
+    "azure-eventhub-checkpointstoreblob>=1.2.0",
     "pydantic>=2.14.4",
 ]
 
@@ -14,8 +16,12 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "azure-storage-blob>=12.31.1",
     "pytest>=9.2.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Integration tests need Docker, so they only run with -m integration.
+addopts = "--strict-markers -m 'not integration'"
+markers = ["integration: needs the containers from `make up`"]

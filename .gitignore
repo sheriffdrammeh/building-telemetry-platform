@@ -21,3 +21,6 @@ htmlcov/
 *.tfstate.*
 *.tfplan
 .terraform/
+
+# Local run output from the simulator and consumer
+*.jsonl

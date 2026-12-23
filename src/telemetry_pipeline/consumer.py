@@ -1,0 +1,473 @@
+"""Validate events from Event Hubs and record one result per event.
+
+    uv run python -m telemetry_pipeline.consumer --mode emulator --output FILE
+
+Processing is at-least-once when the process crashes or restarts, as long as the
+checkpoint store and the output file remain available. A result is written and
+flushed before the checkpoint can move past its event, so a restart repeats the
+events since the last checkpoint instead of losing them. Removing those
+duplicates, by message_key, belongs to the storage pass.
+
+This does not cover machine or power failure: results are flushed to the
+operating system, not forced to disk with fsync.
+"""
+
+import argparse
+import json
+import logging
+import math
+import os
+import signal
+import sys
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, TextIO
+
+from azure.core.exceptions import AzureError, ResourceNotFoundError
+from azure.eventhub import (
+    CloseReason,
+    EventData,
+    EventHubConsumerClient,
+    PartitionContext,
+)
+from azure.eventhub.amqp import AmqpMessageBodyType
+from azure.eventhub.exceptions import EventHubError
+from azure.eventhub.extensions.checkpointstoreblob import BlobCheckpointStore
+
+from telemetry_core.validation import Rejection, message_key, validate
+from telemetry_pipeline.identity import (
+    IdentityError,
+    IdentityMode,
+    authenticated_device_id,
+)
+from telemetry_pipeline.settings import (
+    CHECKPOINT_CONTAINER,
+    CONSUMER_GROUP,
+    ConsumerSettings,
+    SettingsError,
+    consumer_settings,
+)
+
+# Recorded next to the reason codes from telemetry_core. The event itself lacks a
+# trusted identity, so it could not be validated at all.
+IDENTITY_ERROR = "identity_error"
+VALID = "valid"
+
+# Only used for partitions without a checkpoint; a saved checkpoint always takes
+# priority. Which one a new consumer group in Azure should use is decided in the
+# Azure pass.
+START_POSITIONS = {"earliest": "-1", "latest": "@latest"}
+
+DEFAULT_CHECKPOINT_EVERY = 100
+DEFAULT_CHECKPOINT_SECONDS = 10.0
+
+# The SDK visits all partitions in turn from one thread, and waits up to 0.2
+# seconds at each quiet one. With 16 partitions a round can take about 3 seconds,
+# so every visit must handle all buffered events instead of just one.
+_MAX_EVENTS_PER_VISIT = 300
+# After this long, a visit without events calls on_events with an empty list. That
+# is what lets a checkpoint become due by time alone.
+_MAX_WAIT_SECONDS = 0.5
+# A crashed consumer keeps its partitions for six times this long.
+LOAD_BALANCING_SECONDS = 10.0
+_SHUTDOWN_SECONDS = 60.0
+
+_log = logging.getLogger(__name__)
+
+
+class ConsumerError(Exception):
+    """The consumer cannot start or had to stop."""
+
+
+@dataclass
+class _Pending:
+    """Events in one partition whose results are flushed but not checkpointed."""
+
+    last_event: EventData
+    count: int
+    since: float
+
+
+class EventProcessor:
+    """Turns events into result lines, and decides when to checkpoint.
+
+    The SDK currently calls every partition from one thread. The lock means that
+    this class does not depend on that.
+    """
+
+    def __init__(
+        self,
+        mode: IdentityMode,
+        output: TextIO,
+        *,
+        checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
+        checkpoint_seconds: float = DEFAULT_CHECKPOINT_SECONDS,
+        stop_after_events: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.counts: Counter[str] = Counter()
+        self.stop = threading.Event()
+        self.failure: Exception | None = None
+        # The last processed event of each partition, for caught_up().
+        self.positions: dict[str, int] = {}
+        self._mode = mode
+        self._output = output
+        self._checkpoint_every = checkpoint_every
+        self._checkpoint_seconds = checkpoint_seconds
+        self._stop_after_events = stop_after_events
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._pending: dict[str, _Pending] = {}
+        self._last_event_at = clock()
+
+    def idle_seconds(self) -> float:
+        with self._lock:
+            return self._clock() - self._last_event_at
+
+    def fail(self, exc: Exception) -> None:
+        """Remember the first failure and stop."""
+        self.failure = self.failure or exc
+        self.stop.set()
+
+    def on_events(self, context: PartitionContext, events: list[EventData]) -> None:
+        """Process events one by one. The list is empty for a quiet partition."""
+        with self._lock:
+            try:
+                for event in events:
+                    if self.stop.is_set():
+                        # The remaining events are neither recorded nor
+                        # checkpointed, so the next run gets them.
+                        return
+                    self._process(context, event)
+                    self._checkpoint_if_due(context)
+                if not events and not self.stop.is_set():
+                    self._checkpoint_if_due(context)
+            except Exception as exc:
+                # The SDK would log this and carry on. Without working output or
+                # checkpoints the only safe choice is to stop.
+                self.fail(exc)
+
+    def on_partition_close(
+        self, context: PartitionContext, reason: CloseReason
+    ) -> None:
+        """Write the pending checkpoint, if this consumer still owns the partition."""
+        with self._lock:
+            if reason is not CloseReason.SHUTDOWN:
+                # A new owner may already be further ahead. Writing our checkpoint
+                # could move it backwards, so accept some duplicates instead.
+                self._pending.pop(context.partition_id, None)
+                return
+            try:
+                self._checkpoint(context)
+            except Exception as exc:
+                self.fail(exc)
+
+    def on_error(self, context: PartitionContext | None, error: Exception) -> None:
+        """Log errors from receiving and load balancing, which the SDK retries."""
+        if not self.stop.is_set():
+            where = f"partition {context.partition_id}" if context else "load balancing"
+            _log.warning("%s: %s", where, error)
+
+    def _process(self, context: PartitionContext, event: EventData) -> None:
+        result = self._evaluate(event)
+        line = result | {"partition": context.partition_id, "offset": event.offset}
+        self._output.write(json.dumps(line) + "\n")
+        self._output.flush()
+
+        # Only now may a checkpoint include this event.
+        now = self._clock()
+        pending = self._pending.get(context.partition_id)
+        if pending is None:
+            self._pending[context.partition_id] = _Pending(event, 1, now)
+        else:
+            pending.last_event = event
+            pending.count += 1
+
+        self._last_event_at = now
+        self.positions[context.partition_id] = event.sequence_number
+        self.counts[result.get("reason", VALID)] += 1
+        if (
+            self._stop_after_events is not None
+            and self.counts.total() >= self._stop_after_events
+        ):
+            self.stop.set()
+
+    def _evaluate(self, event: EventData) -> dict[str, Any]:
+        try:
+            identity = authenticated_device_id(event, self._mode)
+        except IdentityError:
+            return {"reason": IDENTITY_ERROR}
+
+        # The broker's clock decides what counts as the future.
+        result = validate(_body(event), identity, now=event.enqueued_time)
+        if isinstance(result, Rejection):
+            return {"reason": result.reason}
+        device_id, boot_id, sequence_number = message_key(result)
+        return {"message_key": [device_id, str(boot_id), sequence_number]}
+
+    def _checkpoint_if_due(self, context: PartitionContext) -> None:
+        pending = self._pending.get(context.partition_id)
+        if pending is not None and (
+            pending.count >= self._checkpoint_every
+            or self._clock() - pending.since >= self._checkpoint_seconds
+        ):
+            self._checkpoint(context)
+
+    def _checkpoint(self, context: PartitionContext) -> None:
+        pending = self._pending.get(context.partition_id)
+        if pending is not None:
+            context.update_checkpoint(pending.last_event)
+            del self._pending[context.partition_id]
+
+
+def _body(event: EventData) -> bytes:
+    if event.body_type is not AmqpMessageBodyType.DATA:
+        # Not something a device sends through IoT Hub. An empty body is rejected
+        # as invalid_json, so such an event cannot crash the consumer.
+        return b""
+    return b"".join(event.body)
+
+
+def require_checkpoint_container(
+    store: BlobCheckpointStore, settings: ConsumerSettings
+) -> None:
+    """Fail at startup if checkpoints cannot be read.
+
+    The consumer never creates the container. In Azure its managed identity may
+    not, and otherwise the SDK would retry forever with only a log message.
+    """
+    try:
+        store.list_checkpoints(settings.namespace, settings.event_hub, CONSUMER_GROUP)
+    except ResourceNotFoundError as exc:
+        raise ConsumerError(
+            f"checkpoint container {CHECKPOINT_CONTAINER!r} does not exist. "
+            "Locally, `make up` creates it. In Azure, Terraform does."
+        ) from exc
+    except AzureError as exc:
+        raise ConsumerError(
+            f"cannot read checkpoint container {CHECKPOINT_CONTAINER!r}: {exc}"
+        ) from exc
+
+
+def caught_up(
+    client: EventHubConsumerClient,
+    store: BlobCheckpointStore,
+    settings: ConsumerSettings,
+    processor: EventProcessor,
+    start_position: str,
+) -> bool:
+    """Ask the broker whether the consumer group has processed every event.
+
+    Silence proves nothing. Events can be waiting while a connection is opened, or
+    while a crashed consumer still owns the partition, which takes a minute to
+    expire. This therefore covers all partitions, not only the claimed ones.
+    """
+    positions = {
+        checkpoint["partition_id"]: checkpoint["sequence_number"]
+        for checkpoint in store.list_checkpoints(
+            settings.namespace, settings.event_hub, CONSUMER_GROUP
+        )
+    }
+    for partition_id, position in processor.positions.copy().items():
+        positions[partition_id] = max(position, positions.get(partition_id, position))
+
+    for partition_id in client.get_partition_ids():
+        end = client.get_partition_properties(partition_id)
+        if end["is_empty"]:
+            continue
+        if partition_id not in positions:
+            if start_position == "latest":
+                continue  # The existing events were skipped on purpose.
+            return False
+        if positions[partition_id] < end["last_enqueued_sequence_number"]:
+            return False
+    return True
+
+
+def run(
+    client: EventHubConsumerClient,
+    processor: EventProcessor,
+    *,
+    is_caught_up: Callable[[], bool],
+    start_position: str = "earliest",
+    stop_after_idle: float | None = None,
+) -> None:
+    """Receive until a stop condition, SIGINT or SIGTERM, then shut down cleanly."""
+    interrupted = False
+
+    def interrupt(signum: int, frame: object) -> None:
+        # Only sets a flag: taking a lock in a signal handler can deadlock.
+        nonlocal interrupted
+        interrupted = True
+
+    def receive() -> None:
+        try:
+            client.receive_batch(
+                on_event_batch=processor.on_events,
+                on_error=processor.on_error,
+                on_partition_close=processor.on_partition_close,
+                max_batch_size=_MAX_EVENTS_PER_VISIT,
+                max_wait_time=_MAX_WAIT_SECONDS,
+                starting_position=START_POSITIONS[start_position],
+            )
+        except Exception as exc:
+            processor.failure = processor.failure or exc
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = [signal.signal(number, interrupt) for number in signals]
+    try:
+        # receive_batch() blocks until close() is called, so it needs its own thread.
+        receiver = threading.Thread(target=receive, name="receiver", daemon=True)
+        receiver.start()
+        while receiver.is_alive() and not processor.stop.wait(0.2):
+            if interrupted:
+                processor.stop.set()
+            elif (
+                stop_after_idle is not None
+                and processor.idle_seconds() >= stop_after_idle
+            ):
+                try:
+                    if is_caught_up():
+                        processor.stop.set()
+                    else:
+                        processor.stop.wait(1)  # Do not flood the broker.
+                except Exception as exc:
+                    processor.fail(exc)
+
+        # The receiver finishes its current event, and then on_partition_close
+        # writes the pending checkpoint of every partition.
+        client.close()
+        receiver.join(_SHUTDOWN_SECONDS)
+        if receiver.is_alive():
+            raise ConsumerError("shutdown timed out; some checkpoints may be missing")
+    finally:
+        for number, handler in zip(signals, previous, strict=True):
+            signal.signal(number, handler)
+
+    if processor.failure is not None:
+        raise ConsumerError(f"stopped: {processor.failure}") from processor.failure
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or higher")
+    return value
+
+
+def _positive_seconds(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be more than 0")
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="telemetry_pipeline.consumer",
+        description="Validate events from Event Hubs and write one JSONL result per "
+        "event. Runs until a stop condition, Ctrl+C or SIGTERM.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--mode",
+        type=IdentityMode,
+        choices=list(IdentityMode),
+        required=True,
+        help="where to connect, and which metadata holds the trusted identity",
+    )
+    parser.add_argument(
+        "--output",
+        metavar="FILE",
+        required=True,
+        help="appended to, because a restart continues after the last checkpoint",
+    )
+    parser.add_argument(
+        "--start-position",
+        choices=list(START_POSITIONS),
+        default="earliest",
+        help="only for partitions without a checkpoint; a saved checkpoint always "
+        "takes priority (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=_positive_int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        metavar="N",
+        help="checkpoint a partition after N events (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--checkpoint-seconds",
+        type=_positive_seconds,
+        default=DEFAULT_CHECKPOINT_SECONDS,
+        metavar="T",
+        help="or when its oldest event without a checkpoint is T seconds old "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "--stop-after-idle",
+        type=_positive_seconds,
+        metavar="SECONDS",
+        help="stop when no events have arrived for this long and the consumer group "
+        "has processed everything in the event hub",
+    )
+    parser.add_argument(
+        "--stop-after-events",
+        type=_positive_int,
+        metavar="N",
+        help="start a controlled shutdown once at least N events have been "
+        "processed; a few more may finish before it completes",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    # Its errors reach on_error, which logs them once and without internals.
+    logging.getLogger("azure.eventhub").setLevel(logging.ERROR)
+
+    try:
+        settings = consumer_settings(args.mode, os.environ)
+        with BlobCheckpointStore.from_connection_string(
+            settings.storage_connection, CHECKPOINT_CONTAINER
+        ) as store:
+            require_checkpoint_container(store, settings)
+            client = EventHubConsumerClient.from_connection_string(
+                settings.event_hub_connection,
+                consumer_group=CONSUMER_GROUP,
+                eventhub_name=settings.event_hub,
+                checkpoint_store=store,
+                load_balancing_interval=LOAD_BALANCING_SECONDS,
+            )
+            with client, open(args.output, "a", encoding="utf-8") as output:
+                client.get_partition_ids()  # Fail now if Event Hubs is unreachable.
+                processor = EventProcessor(
+                    args.mode,
+                    output,
+                    checkpoint_every=args.checkpoint_every,
+                    checkpoint_seconds=args.checkpoint_seconds,
+                    stop_after_events=args.stop_after_events,
+                )
+                try:
+                    run(
+                        client,
+                        processor,
+                        is_caught_up=lambda: caught_up(
+                            client, store, settings, processor, args.start_position
+                        ),
+                        start_position=args.start_position,
+                        stop_after_idle=args.stop_after_idle,
+                    )
+                finally:
+                    counts = dict(sorted(processor.counts.items()))
+                    print(json.dumps({"processed": processor.counts.total(), **counts}))
+    except (SettingsError, ConsumerError, EventHubError, OSError) as exc:
+        sys.exit(f"consumer: {exc}")
+
+
+if __name__ == "__main__":
+    main()
