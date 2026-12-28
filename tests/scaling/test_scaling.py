@@ -1,0 +1,400 @@
+"""KEDA scales the consumer in the local kind cluster. Run with `make test-scaling`.
+
+First the test proves that KEDA reads the checkpoints the consumer writes. Without
+that, KEDA would also scale up, but because it sees no progress at all.
+"""
+
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from azure.eventhub import EventData, EventHubProducerClient, parse_connection_string
+from azure.storage.blob import ContainerClient
+
+from telemetry_pipeline.consumer import LOAD_BALANCING_SECONDS
+from telemetry_pipeline.sender import read_messages, to_event
+from telemetry_pipeline.settings import (
+    AZURITE_CONNECTION_STRING,
+    CHECKPOINT_CONTAINER,
+    CONSUMER_GROUP,
+    EMULATOR_CONNECTION_STRING,
+    EVENT_HUB,
+    EVENT_HUB_VARIABLE,
+    STORAGE_VARIABLE,
+)
+
+pytestmark = pytest.mark.integration
+
+NAME = "telemetry-consumer"
+MISMATCH = "host-mismatch"
+PARTITIONS = 16
+SENSORS = 200
+BACKLOG = 40_000
+# The emulator throttles at 1000 events per second, like one Azure throughput unit.
+SEND_PER_SECOND = 900
+# An ownership record that is not renewed for this long has expired.
+OWNERSHIP_EXPIRY = timedelta(seconds=6 * LOAD_BALANCING_SECONDS)
+
+type Key = tuple[str, str, int]
+
+
+def run(*command: str, stdin: str | None = None) -> str:
+    done = subprocess.run(
+        command, input=stdin, capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, f"{command}: {done.stderr}"
+    return done.stdout
+
+
+def kubectl(*args: str, stdin: str | None = None) -> str:
+    context = ("--context", "kind-telemetry", "--namespace", "telemetry")
+    return run("kubectl", *context, *args, stdin=stdin)
+
+
+def get(kind: str, name: str) -> dict[str, Any]:
+    return json.loads(kubectl("get", kind, name, "--output", "json"))
+
+
+def wait_for(what: str, condition: Callable[[], bool], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if condition():
+                return
+        except AssertionError as exc:  # KEDA has no answer while it reconfigures.
+            print(f"retrying: {str(exc)[-150:].strip()}")
+        assert time.monotonic() < deadline, f"timed out waiting until {what}"
+        time.sleep(2)
+
+
+# The event hub, seen from the host
+
+
+@pytest.fixture(scope="module")
+def producer() -> Iterator[EventHubProducerClient]:
+    with EventHubProducerClient.from_connection_string(
+        EMULATOR_CONNECTION_STRING, eventhub_name=EVENT_HUB
+    ) as client:
+        yield client
+
+
+def partition_ends(producer: EventHubProducerClient) -> dict[str, dict[str, Any]]:
+    return {p: producer.get_partition_properties(p) for p in producer.get_partition_ids()}
+
+
+def retained_events(producer: EventHubProducerClient) -> int:
+    return sum(
+        end["last_enqueued_sequence_number"] - end["beginning_sequence_number"] + 1
+        for end in partition_ends(producer).values()
+        if not end["is_empty"]
+    )
+
+
+def send_new_messages(
+    producer: EventHubProducerClient, directory: Path, count: int
+) -> set[Key]:
+    """Send unique valid messages, spread evenly over all partitions."""
+    # Always a new seed, so that old results can never pass as new ones.
+    seed = random.randrange(1_000_000_000)
+    path = directory / f"{seed}.jsonl"
+    command = [sys.executable, "-m", "telemetry_sim", "--sensors", str(SENSORS)]
+    options = {"--seed": seed, "--duration": count // SENSORS, "--interval": 1}
+    run(*command, *(str(x) for o in options.items() for x in o), "--output", str(path))
+
+    by_partition: dict[str, list[EventData]] = defaultdict(list)
+    keys: set[Key] = set()
+    with path.open(encoding="utf-8") as file:
+        for message in read_messages(file):
+            partition = int(message.authenticated_device_id.split("-")[1]) % PARTITIONS
+            by_partition[str(partition)].append(to_event(message))
+            body = json.loads(message.payload)
+            keys.add((body["device_id"], body["boot_id"], body["sequence_number"]))
+    assert len(keys) == count
+    assert len(by_partition) == PARTITIONS
+
+    started, sent, size = time.monotonic(), 0, 100
+    for first in range(0, count // PARTITIONS + size, size):
+        for partition, events in by_partition.items():
+            if chunk := events[first : first + size]:
+                producer.send_batch(chunk, partition_id=partition)
+                sent += len(chunk)
+                due = started + sent / SEND_PER_SECOND
+                time.sleep(max(0, due - time.monotonic()))
+    assert sent == count
+    print(f"sent {count} messages, simulator seed {seed}")
+    return keys
+
+
+# KEDA
+
+
+def lag(scaled_object: str) -> int:
+    """The value that KEDA gives to the autoscaler."""
+    path = (
+        "/apis/external.metrics.k8s.io/v1beta1/namespaces/telemetry/"
+        "s0-azure-eventhub-processing"
+        f"?labelSelector=scaledobject.keda.sh%2Fname%3D{scaled_object}"
+    )
+    [item] = json.loads(kubectl("get", "--raw", path))["items"]
+    # A Kubernetes quantity: 1500m is 1.5, and 2k is 2000.
+    number, unit = re.fullmatch(r"(\d+)([mkMG]?)", item["value"]).groups()
+    scale = {"m": 0.001, "": 1, "k": 10**3, "M": 10**6, "G": 10**9}[unit]
+    return round(int(number) * scale)
+
+
+def is_ready(scaled_object: str) -> bool:
+    conditions = get("scaledobject", scaled_object).get("status", {}).get("conditions", [])
+    return any(c["type"] == "Ready" and c["status"] == "True" for c in conditions)
+
+
+def connection_strings() -> tuple[str, str]:
+    """What KEDA uses, from the Secret its TriggerAuthentication refers to."""
+    references = {
+        item["parameter"]: (item["name"], item["key"])
+        for item in get("triggerauthentication", NAME)["spec"]["secretTargetRef"]
+    }
+    values = []
+    for parameter in ("connection", "storageConnection"):
+        name, key = references[parameter]
+        template = f"go-template={{{{index .data {json.dumps(key)} | base64decode}}}}"
+        values.append(kubectl("get", "secret", name, "--output", template))
+    return values[0], values[1]
+
+
+@pytest.fixture
+def mismatched_scaled_object() -> Iterator[None]:
+    """Like the real one, but it reaches the same emulator by its IP address.
+
+    It scales a Deployment without pods of its own, never the consumer.
+    """
+    network = '{{(index .NetworkSettings.Networks "telemetry-platform_default").IPAddress}}'
+    container = "telemetry-platform-eventhubs-emulator-1"
+    address = run("docker", "inspect", container, "--format", network).strip()
+    event_hub, storage = connection_strings()
+    host = parse_connection_string(event_hub).fully_qualified_namespace
+    assert address and address != host
+
+    spec = get("scaledobject", NAME)["spec"]
+    trigger = spec["triggers"][0]
+    # High enough that KEDA does not cap the value it reports.
+    trigger["metadata"]["unprocessedEventThreshold"] = "1000000000"
+    trigger["authenticationRef"]["name"] = MISMATCH
+    labels = {"app": MISMATCH}
+    pod = {"containers": [{"name": "unused", "image": "unused"}]}
+    objects = [
+        {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "stringData": {
+                EVENT_HUB_VARIABLE: event_hub.replace(host, address),
+                STORAGE_VARIABLE: storage,
+            },
+        },
+        {
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "TriggerAuthentication",
+            "spec": {
+                "secretTargetRef": [
+                    {"parameter": parameter, "name": MISMATCH, "key": key}
+                    for parameter, key in (
+                        ("connection", EVENT_HUB_VARIABLE),
+                        ("storageConnection", STORAGE_VARIABLE),
+                    )
+                ]
+            },
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "spec": {
+                "replicas": 1,
+                "paused": True,  # No pod is ever created.
+                "selector": {"matchLabels": labels},
+                "template": {"metadata": {"labels": labels}, "spec": pod},
+            },
+        },
+        {
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "spec": {
+                "scaleTargetRef": {"name": MISMATCH},
+                "minReplicaCount": 1,
+                "maxReplicaCount": 1,
+                "triggers": [trigger],
+            },
+        },
+    ]
+    items = [item | {"metadata": {"name": MISMATCH}} for item in objects]
+    manifest = json.dumps({"apiVersion": "v1", "kind": "List", "items": items})
+    kubectl("apply", "--filename", "-", stdin=manifest)
+    try:
+        yield
+    finally:
+        kubectl("delete", "--ignore-not-found", "--filename", "-", stdin=manifest)
+
+
+@contextmanager
+def paused_consumer() -> Iterator[None]:
+    """Like an outage: no consumer runs, so the events pile up."""
+    annotation = "autoscaling.keda.sh/paused-replicas"
+    kubectl("annotate", "scaledobject", NAME, f"{annotation}=0", "--overwrite")
+    try:
+        wait_for("the consumer has stopped", lambda: not pods(), 60)
+        yield
+    finally:
+        kubectl("annotate", "scaledobject", NAME, f"{annotation}-")
+
+
+# The consumer pods
+
+
+def pods() -> list[str]:
+    """Pods that are not being deleted."""
+    selector = f"app.kubernetes.io/instance={NAME}"
+    listed = json.loads(kubectl("get", "pods", "-l", selector, "--output", "json"))
+    return [
+        pod["metadata"]["name"]
+        for pod in listed["items"]
+        if "deletionTimestamp" not in pod["metadata"]
+    ]
+
+
+def results() -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every result with the pod that wrote it, including pods that are gone."""
+    directory = "/var/local-path-provisioner/*_telemetry_telemetry-results"
+    script = f"cd {directory} && grep -H message_key *.jsonl"
+    done = subprocess.run(
+        ["docker", "exec", "telemetry-control-plane", "sh", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    for line in done.stdout.splitlines():
+        file, _, result = line.partition(":")
+        yield file.removesuffix(".jsonl"), json.loads(result)
+
+
+def owners(container: ContainerClient, host: str) -> dict[str, set[str]]:
+    """Partitions per consumer, from the ownership records that have not expired."""
+    prefix = f"{host}/{EVENT_HUB}/{CONSUMER_GROUP}/ownership/"
+    oldest = datetime.now(UTC) - OWNERSHIP_EXPIRY
+    owned: dict[str, set[str]] = defaultdict(set)
+    for blob in container.list_blobs(name_starts_with=prefix, include=["metadata"]):
+        owner = blob.metadata["ownerid"]
+        if owner and blob.last_modified > oldest:
+            owned[owner].add(blob.name.removeprefix(prefix))
+    return dict(owned)
+
+
+# The tests
+
+
+@pytest.fixture(scope="module")
+def container() -> Iterator[ContainerClient]:
+    with ContainerClient.from_connection_string(
+        AZURITE_CONNECTION_STRING, CHECKPOINT_CONTAINER
+    ) as client:
+        yield client
+
+
+def assert_same_checkpoints(
+    producer: EventHubProducerClient, container: ContainerClient, directory: Path
+) -> str:
+    """Return the namespace host that the consumer and KEDA share."""
+    # What the consumer pods use.
+    [pod_container] = get("deployment", NAME)["spec"]["template"]["spec"]["containers"]
+    environ = {item["name"]: item.get("value") for item in pod_container["env"]}
+    host = environ["TELEMETRY_EMULATOR_HOST"]
+
+    # What KEDA uses.
+    event_hub, storage = connection_strings()
+    connection = parse_connection_string(event_hub)
+    metadata = get("scaledobject", NAME)["spec"]["triggers"][0]["metadata"]
+    assert connection.fully_qualified_namespace == host
+    assert connection.eventhub_name == EVENT_HUB
+    assert f"//{environ['TELEMETRY_AZURITE_HOST']}:10000/" in storage
+    assert metadata["consumerGroup"] == CONSUMER_GROUP
+    assert metadata["blobContainer"] == CHECKPOINT_CONTAINER
+    assert metadata["checkpointStrategy"] == "blobMetadata"
+
+    # The blobs that the pods really write, at the path that KEDA builds: only the
+    # consumer group is lowercased there.
+    send_new_messages(producer, directory, 10 * SENSORS)
+    ends = {
+        partition: end["last_enqueued_sequence_number"]
+        for partition, end in partition_ends(producer).items()
+    }
+    keda_path = (
+        f"{connection.fully_qualified_namespace}/{connection.eventhub_name}/"
+        f"{metadata['consumerGroup'].lower()}/checkpoint/"
+    )
+
+    def checkpoints() -> dict[str, int]:
+        blobs = container.list_blobs(name_starts_with=keda_path, include=["metadata"])
+        return {
+            blob.name.removeprefix(keda_path): int(blob.metadata["sequencenumber"])
+            for blob in blobs
+        }
+
+    wait_for("every partition is checkpointed", lambda: checkpoints() == ends, 90)
+    return host
+
+
+def test_scaling(producer, container, mismatched_scaled_object, tmp_path):
+    host = assert_same_checkpoints(producer, container, tmp_path)
+    # The proof that KEDA reads those blobs: it sees no lag. With another host it
+    # counts every event, and yet reports that it is ready.
+    wait_for("KEDA reports a lag of 0", lambda: lag(NAME) == 0, 30)
+    wait_for("the mismatched ScaledObject is ready", lambda: is_ready(MISMATCH), 30)
+    assert lag(MISMATCH) == retained_events(producer) > 0
+    print(f"checkpoint path {host}/{EVENT_HUB}/{CONSUMER_GROUP}/checkpoint/ is shared")
+    print(f"lag 0; with a mismatched host it would be {lag(MISMATCH)}")
+    wait_for("there is one pod", lambda: len(pods()) == 1, 120)
+
+    with paused_consumer():
+        expected = send_new_messages(producer, tmp_path, BACKLOG)
+    started = time.monotonic()
+    wait_for("KEDA reports the backlog", lambda: lag(NAME) > 0, 30)
+    most_pods, most_owners, last = 0, {}, None
+    deadline = started + 420
+    while True:
+        running, unprocessed, owned = pods(), lag(NAME), owners(container, host)
+        most_pods = max(most_pods, len(running))
+        most_owners = max(most_owners, owned, key=len)
+        if (state := (len(running), len(owned), unprocessed)) != last:
+            seconds = time.monotonic() - started
+            print(f"{seconds:4.0f} s: {state[0]} pods, {state[1]} owners, lag {state[2]}")
+            last = state
+        if most_pods > 1 and len(running) == 1 and unprocessed == 0:
+            break
+        assert time.monotonic() < deadline, "the consumer did not scale back to 1"
+        time.sleep(2)
+
+    assert 1 < most_pods <= PARTITIONS
+    assert len(most_owners) > 1
+    print("partitions per owner:", sorted(map(sorted, most_owners.values())))
+
+    seen: Counter[Key] = Counter()
+    partitions: dict[str, set[str]] = defaultdict(set)
+    for pod, result in results():
+        key = tuple(result["message_key"])
+        if key in expected:
+            seen[key] += 1
+            partitions[pod].add(result["partition"])
+    missing = expected - seen.keys()
+    assert not missing, f"{len(missing)} of {len(expected)} messages were not processed"
+    assert len(partitions) > 1
+    print(
+        f"{len(seen)} messages processed by {len(partitions)} pods, "
+        f"at most {most_pods} at once; {seen.total() - len(seen)} duplicates"
+    )

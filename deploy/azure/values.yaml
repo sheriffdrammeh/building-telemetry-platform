@@ -1,0 +1,13 @@
+# PLACEHOLDERS for the Azure pass. Rendering fails until every empty value is set.
+#
+# Still to do in the Azure pass:
+# - The consumer itself only supports connection strings in cloud mode so far.
+# - Every Azure name must be lowercase, or KEDA and the consumer use different
+#   checkpoint paths.
+mode: cloud
+auth:
+  type: workloadIdentity
+  clientId: ""
+  eventHubNamespace: ""
+  eventHubName: ""
+  storageAccountName: ""

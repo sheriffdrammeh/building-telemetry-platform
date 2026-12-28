@@ -1,0 +1,11 @@
+# Only for `make test-scaling`, on top of values.yaml.
+scaling:
+  # The production default of 300 seconds would only make the test wait.
+  scaleDownStabilizationSeconds: 15
+# The consumer only writes a line per event so far, and would clear the backlog before
+# the autoscaler reacts. This limit stands in for the slower storage of a later pass.
+resources:
+  requests:
+    cpu: 50m
+  limits:
+    cpu: 100m

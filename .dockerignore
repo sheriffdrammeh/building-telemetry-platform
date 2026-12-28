@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+tests
+docs
+charts
+deploy
+**/*.jsonl
+**/.env
+**/.env.*

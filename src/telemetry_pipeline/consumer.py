@@ -38,6 +38,7 @@ from azure.eventhub.exceptions import EventHubError
 from azure.eventhub.extensions.checkpointstoreblob import BlobCheckpointStore
 
 from telemetry_core.validation import Rejection, message_key, validate
+from telemetry_pipeline.heartbeat import Heartbeat
 from telemetry_pipeline.identity import (
     IdentityError,
     IdentityMode,
@@ -107,6 +108,7 @@ class EventProcessor:
         checkpoint_seconds: float = DEFAULT_CHECKPOINT_SECONDS,
         stop_after_events: int | None = None,
         clock: Callable[[], float] = time.monotonic,
+        beat: Callable[[], None] = lambda: None,
     ) -> None:
         self.counts: Counter[str] = Counter()
         self.stop = threading.Event()
@@ -122,6 +124,8 @@ class EventProcessor:
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._last_event_at = clock()
+        self._beat = beat
+        self._owned: set[str] = set()
 
     def idle_seconds(self) -> float:
         with self._lock:
@@ -134,8 +138,10 @@ class EventProcessor:
 
     def on_events(self, context: PartitionContext, events: list[EventData]) -> None:
         """Process events one by one. The list is empty for a quiet partition."""
+        self._owned.add(context.partition_id)
         with self._lock:
             try:
+                self._beat()
                 for event in events:
                     if self.stop.is_set():
                         # The remaining events are neither recorded nor
@@ -143,6 +149,7 @@ class EventProcessor:
                         return
                     self._process(context, event)
                     self._checkpoint_if_due(context)
+                    self._beat()
                 if not events and not self.stop.is_set():
                     self._checkpoint_if_due(context)
             except Exception as exc:
@@ -150,10 +157,24 @@ class EventProcessor:
                 # checkpoints the only safe choice is to stop.
                 self.fail(exc)
 
+    def on_partition_initialize(self, context: PartitionContext) -> None:
+        self._owned.add(context.partition_id)
+
+    def on_load_balancing(self) -> None:
+        """Beat for a completed load-balancing round, if there is nothing to receive.
+
+        Without partitions the SDK never calls on_events. With partitions, only the
+        receiver may beat: this runs on another thread, and would otherwise hide a
+        receiver that hangs. It takes no lock, because a hung receiver may hold it.
+        """
+        if not self._owned:
+            self._beat()
+
     def on_partition_close(
         self, context: PartitionContext, reason: CloseReason
     ) -> None:
         """Write the pending checkpoint, if this consumer still owns the partition."""
+        self._owned.discard(context.partition_id)
         with self._lock:
             if reason is not CloseReason.SHUTDOWN:
                 # A new owner may already be further ahead. Writing our checkpoint
@@ -166,7 +187,15 @@ class EventProcessor:
                 self.fail(exc)
 
     def on_error(self, context: PartitionContext | None, error: Exception) -> None:
-        """Log errors from receiving and load balancing, which the SDK retries."""
+        """Log errors from receiving and load balancing, which the SDK retries.
+
+        An attempt that failed is still progress. Restarting the consumer would not
+        repair an Event Hubs or storage outage.
+        """
+        if context:
+            self._beat()
+        else:
+            self.on_load_balancing()
         if not self.stop.is_set():
             where = f"partition {context.partition_id}" if context else "load balancing"
             _log.warning("%s: %s", where, error)
@@ -229,6 +258,21 @@ def _body(event: EventData) -> bytes:
         # as invalid_json, so such an event cannot crash the consumer.
         return b""
     return b"".join(event.body)
+
+
+class _CheckpointStore(BlobCheckpointStore):
+    """Reports each load-balancing round, for which the SDK has no callback.
+
+    Every round starts by listing the ownership records, and nothing else does.
+    """
+
+    on_load_balancing: Callable[[], None] | None = None
+
+    def list_ownership(self, *args: Any, **kwargs: Any) -> Any:
+        ownership = super().list_ownership(*args, **kwargs)
+        if self.on_load_balancing is not None:
+            self.on_load_balancing()
+        return ownership
 
 
 def require_checkpoint_container(
@@ -308,6 +352,7 @@ def run(
             client.receive_batch(
                 on_event_batch=processor.on_events,
                 on_error=processor.on_error,
+                on_partition_initialize=processor.on_partition_initialize,
                 on_partition_close=processor.on_partition_close,
                 max_batch_size=_MAX_EVENTS_PER_VISIT,
                 max_wait_time=_MAX_WAIT_SECONDS,
@@ -421,6 +466,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="start a controlled shutdown once at least N events have been "
         "processed; a few more may finish before it completes",
     )
+    parser.add_argument(
+        "--heartbeat-file",
+        metavar="FILE",
+        help="touched while the consumer makes progress, for a liveness probe that "
+        "checks its age",
+    )
     return parser
 
 
@@ -432,7 +483,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     try:
         settings = consumer_settings(args.mode, os.environ)
-        with BlobCheckpointStore.from_connection_string(
+        beat: Callable[[], None] = lambda: None
+        if args.heartbeat_file:
+            beat = Heartbeat(args.heartbeat_file).beat
+        with _CheckpointStore.from_connection_string(
             settings.storage_connection, CHECKPOINT_CONTAINER
         ) as store:
             require_checkpoint_container(store, settings)
@@ -451,7 +505,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                     checkpoint_every=args.checkpoint_every,
                     checkpoint_seconds=args.checkpoint_seconds,
                     stop_after_events=args.stop_after_events,
+                    beat=beat,
                 )
+                store.on_load_balancing = processor.on_load_balancing
                 try:
                     run(
                         client,

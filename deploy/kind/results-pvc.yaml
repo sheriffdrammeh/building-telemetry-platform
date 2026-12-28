@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: telemetry-results
+spec:
+  # Allows many pods, because the kind cluster has only one node.
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

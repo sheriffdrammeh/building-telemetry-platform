@@ -1,0 +1,56 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "telemetry-consumer.labels" . | nindent 4 }}
+spec:
+  {{- if eq .Values.auth.type "workloadIdentity" }}
+  podIdentity:
+    provider: azure-workload
+    identityId: {{ required "auth.clientId is required" .Values.auth.clientId | quote }}
+  {{- else }}
+  secretTargetRef:
+    - parameter: connection
+      name: {{ .Values.auth.secretName }}
+      key: TELEMETRY_EVENTHUB_CONNECTION_STRING
+    - parameter: storageConnection
+      name: {{ .Values.auth.secretName }}
+      key: TELEMETRY_STORAGE_CONNECTION_STRING
+  {{- end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "telemetry-consumer.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ .Release.Name }}
+  minReplicaCount: {{ .Values.scaling.minReplicas }}
+  maxReplicaCount: {{ .Values.scaling.maxReplicas }}
+  {{- if .Values.scaling.scaleDownStabilizationSeconds }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: {{ .Values.scaling.scaleDownStabilizationSeconds }}
+  {{- end }}
+  triggers:
+    - type: azure-eventhub
+      authenticationRef:
+        name: {{ .Release.Name }}
+      metadata:
+        # These three are fixed in the consumer's code. If they or the namespace host
+        # differ, KEDA finds no checkpoints, counts every event as unprocessed and
+        # scales up, while this ScaledObject still reports Ready.
+        consumerGroup: processing
+        blobContainer: checkpoints-processing
+        checkpointStrategy: blobMetadata
+        unprocessedEventThreshold: {{ .Values.scaling.unprocessedEventThreshold | quote }}
+        {{- if eq .Values.auth.type "workloadIdentity" }}
+        eventHubNamespace: {{ required "auth.eventHubNamespace is required" .Values.auth.eventHubNamespace | quote }}
+        eventHubName: {{ required "auth.eventHubName is required" .Values.auth.eventHubName | quote }}
+        storageAccountName: {{ required "auth.storageAccountName is required" .Values.auth.storageAccountName | quote }}
+        {{- end }}

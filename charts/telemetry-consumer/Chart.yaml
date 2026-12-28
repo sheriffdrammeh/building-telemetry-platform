@@ -1,0 +1,5 @@
+apiVersion: v2
+name: telemetry-consumer
+description: The Event Hubs consumer, scaled by KEDA on unprocessed events
+type: application
+version: 0.1.0

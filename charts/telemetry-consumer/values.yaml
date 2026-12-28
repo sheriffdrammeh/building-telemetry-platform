@@ -1,0 +1,61 @@
+# Production defaults. deploy/kind and deploy/azure hold what differs per cluster.
+
+image:
+  repository: ghcr.io/sheriffdrammeh/building-telemetry-platform/consumer
+  tag: "" # Required: the commit SHA.
+
+# cloud trusts only the identity that IoT Hub adds. emulator trusts a property that
+# any device can set, and can only connect to the hosts below.
+mode: cloud
+emulator:
+  host: ""
+  azuriteHost: ""
+
+auth:
+  # connectionString or workloadIdentity.
+  type: connectionString
+  # An existing Secret with the keys TELEMETRY_EVENTHUB_CONNECTION_STRING, which
+  # must contain EntityPath, and TELEMETRY_STORAGE_CONNECTION_STRING. The chart
+  # never contains the values.
+  secretName: telemetry-connections
+  # Only for workloadIdentity.
+  clientId: ""
+  eventHubNamespace: "" # Without .servicebus.windows.net
+  eventHubName: ""
+  storageAccountName: ""
+
+resources:
+  requests:
+    # A pod uses about 50 MB, and under 1% of a core when idle.
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    # Protects the node. There is no CPU limit: throttling would delay
+    # checkpoints and lease renewal just when there is a backlog.
+    memory: 512Mi
+
+scaling:
+  minReplicas: 1
+  # One pod per partition. Another pod would not get a partition.
+  maxReplicas: 16
+  # Must stay above the lag of a healthy consumer. It checkpoints every 100 events,
+  # so 16 partitions can show up to 1,600 events that are already processed.
+  unprocessedEventThreshold: 2000
+  # Empty keeps the Kubernetes default of 300 seconds.
+  scaleDownStabilizationSeconds: null
+
+liveness:
+  # Must stay above 173 seconds, the longest a checkpoint can take during a storage
+  # outage before the SDK gives up. See ADR 002 before lowering it.
+  maxHeartbeatAgeSeconds: 240
+
+# Must exceed the consumer's own 60 second shutdown timeout, or Kubernetes kills it
+# before it has written its last checkpoints.
+terminationGracePeriodSeconds: 90
+
+# Where each pod writes <pod name>.jsonl. An emptyDir is lost with its pod, which is
+# only acceptable until the storage pass replaces these files. When the volume is
+# full, the pod is evicted and a new one continues from the checkpoint.
+resultsVolume:
+  emptyDir:
+    sizeLimit: 1Gi

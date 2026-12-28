@@ -1,5 +1,7 @@
 """Names and connection strings for the streaming chain."""
 
+import ipaddress
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -12,21 +14,44 @@ CONSUMER_GROUP = "processing"
 # One container per consumer group, so that alerting can get its own later.
 CHECKPOINT_CONTAINER = f"checkpoints-{CONSUMER_GROUP}"
 
-# These are not secrets. Microsoft publishes them for its local emulators, every
-# installation has the same ones, and they only work against localhost.
-EMULATOR_CONNECTION_STRING = (
-    "Endpoint=sb://localhost;"
-    "SharedAccessKeyName=RootManageSharedAccessKey;"
-    "SharedAccessKey=SAS_KEY_VALUE;"
-    "UseDevelopmentEmulator=true;"
-)
-AZURITE_CONNECTION_STRING = (
-    "DefaultEndpointsProtocol=http;"
-    "AccountName=devstoreaccount1;"
-    "AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/"
-    "K1SZFPTOtr/KBHBeksoGMGw==;"
-    "BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;"
-)
+DEFAULT_EMULATOR_HOST = "localhost"
+DEFAULT_AZURITE_HOST = "127.0.0.1"
+
+
+# These are not secrets. Microsoft publishes them for its local emulators, and
+# every installation has the same ones.
+def _emulator_connection_string(host: str) -> str:
+    return (
+        f"Endpoint=sb://{host};"
+        "SharedAccessKeyName=RootManageSharedAccessKey;"
+        "SharedAccessKey=SAS_KEY_VALUE;"
+        "UseDevelopmentEmulator=true;"
+    )
+
+
+def _azurite_connection_string(host: str) -> str:
+    return (
+        "DefaultEndpointsProtocol=http;"
+        "AccountName=devstoreaccount1;"
+        "AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/"
+        "K1SZFPTOtr/KBHBeksoGMGw==;"
+        f"BlobEndpoint=http://{host}:10000/devstoreaccount1;"
+    )
+
+
+EMULATOR_CONNECTION_STRING = _emulator_connection_string(DEFAULT_EMULATOR_HOST)
+AZURITE_CONNECTION_STRING = _azurite_connection_string(DEFAULT_AZURITE_HOST)
+
+# Emulator mode trusts an identity that any device can set, so it must never reach
+# a real Azure service. Only these hosts can be changed, never a whole connection
+# string.
+EMULATOR_HOST_VARIABLE = "TELEMETRY_EMULATOR_HOST"
+AZURITE_HOST_VARIABLE = "TELEMETRY_AZURITE_HOST"
+
+# One DNS label: without a dot it cannot name an Azure service. Lowercase, because
+# the checkpoint path is lowercased by this SDK but not by KEDA. It starts with a
+# letter, because some resolvers read a bare number as an IP address.
+_HOST_LABEL = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 
 # Cloud mode reads real secrets from these variables. They have no defaults and
 # must never be committed.
@@ -51,10 +76,12 @@ def consumer_settings(
     mode: IdentityMode, environ: Mapping[str, str]
 ) -> ConsumerSettings:
     if mode is IdentityMode.EMULATOR:
+        host = _local_host(environ, EMULATOR_HOST_VARIABLE, DEFAULT_EMULATOR_HOST)
+        azurite = _local_host(environ, AZURITE_HOST_VARIABLE, DEFAULT_AZURITE_HOST)
         return ConsumerSettings(
-            event_hub_connection=EMULATOR_CONNECTION_STRING,
-            storage_connection=AZURITE_CONNECTION_STRING,
-            namespace="localhost",
+            event_hub_connection=_emulator_connection_string(host),
+            storage_connection=_azurite_connection_string(azurite),
+            namespace=host,
             event_hub=EVENT_HUB,
         )
 
@@ -79,3 +106,18 @@ def consumer_settings(
         namespace=parsed.fully_qualified_namespace,
         event_hub=parsed.eventhub_name,
     )
+
+
+def _local_host(environ: Mapping[str, str], variable: str, default: str) -> str:
+    host = environ.get(variable, default)
+    if not _HOST_LABEL.fullmatch(host):
+        try:
+            # Not ip_address(): it accepts any text as an IPv6 zone, such as
+            # "fe80::1%;EntityPath=x", and KEDA cannot use an IPv6 host here.
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise SettingsError(
+                f"{variable} must be an IPv4 address or a lowercase name without "
+                f"dots, not {host!r}"
+            ) from None
+    return host

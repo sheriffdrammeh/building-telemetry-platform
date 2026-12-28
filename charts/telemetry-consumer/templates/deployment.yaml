@@ -1,0 +1,97 @@
+{{- include "telemetry-consumer.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "telemetry-consumer.labels" . | nindent 4 }}
+spec:
+  # No replicas here: a Helm upgrade would reset what the autoscaler has chosen.
+  selector:
+    matchLabels:
+      {{- include "telemetry-consumer.selectorLabels" . | nindent 6 }}
+  strategy:
+    rollingUpdate:
+      # Extra pods would exceed the number of partitions and take some over, only to
+      # move them again. Nothing calls this consumer, so a short gap is harmless.
+      maxSurge: 0
+      maxUnavailable: 25%
+  template:
+    metadata:
+      labels:
+        {{- include "telemetry-consumer.selectorLabels" . | nindent 8 }}
+        {{- if eq .Values.auth.type "workloadIdentity" }}
+        azure.workload.identity/use: "true"
+        {{- end }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}
+      automountServiceAccountToken: false
+      # Keeps Python from being PID 1, which ignores SIGTERM until a handler exists. A
+      # pod stopped while it starts would otherwise run on until it is killed.
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: consumer
+          image: "{{ .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}"
+          args:
+            - --mode={{ .Values.mode }}
+            - --output=/results/$(POD_NAME).jsonl
+            - --heartbeat-file=/run/heartbeat/beat
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if eq .Values.mode "emulator" }}
+            - name: TELEMETRY_EMULATOR_HOST
+              value: {{ required "emulator.host is required" .Values.emulator.host | quote }}
+            - name: TELEMETRY_AZURITE_HOST
+              value: {{ required "emulator.azuriteHost is required" .Values.emulator.azuriteHost | quote }}
+            {{- else if eq .Values.auth.type "connectionString" }}
+            {{- range list "TELEMETRY_EVENTHUB_CONNECTION_STRING" "TELEMETRY_STORAGE_CONNECTION_STRING" }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.auth.secretName }}
+                  key: {{ . }}
+            {{- end }}
+            {{- end }}
+          # There is no readiness probe, because nothing connects to this pod.
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - find /run/heartbeat/beat -newermt '-{{ .Values.liveness.maxHeartbeatAgeSeconds }} seconds' | grep -q .
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 2
+            # A hung consumer cannot shut down cleanly, so do not wait 90 seconds for it.
+            terminationGracePeriodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: results
+              mountPath: /results
+            - name: heartbeat
+              mountPath: /run/heartbeat
+      volumes:
+        - name: results
+          {{- toYaml .Values.resultsVolume | nindent 10 }}
+        - name: heartbeat
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
