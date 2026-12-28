@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from telemetry_pipeline.identity import IdentityMode
@@ -7,15 +9,24 @@ from telemetry_pipeline.settings import (
     EMULATOR_CONNECTION_STRING,
     EMULATOR_HOST_VARIABLE,
     EVENT_HUB_VARIABLE,
+    POSTGRES_HOST_VARIABLE,
+    POSTGRES_PASSWORD_FILE_VARIABLE,
     STORAGE_VARIABLE,
     ConsumerSettings,
+    DatabaseRole,
+    DatabaseSettings,
     SettingsError,
     consumer_settings,
+    database_settings,
 )
 
 
 def emulator(environ: dict[str, str]) -> ConsumerSettings:
     return consumer_settings(IdentityMode.EMULATOR, environ)
+
+
+def database(environ: dict[str, str]) -> DatabaseSettings:
+    return database_settings(IdentityMode.EMULATOR, DatabaseRole.CONSUMER, environ)
 
 
 def test_emulator_defaults_are_unchanged():
@@ -41,12 +52,17 @@ def test_custom_hosts_change_nothing_else(host):
     )
 
 
-@pytest.mark.parametrize("variable", [EMULATOR_HOST_VARIABLE, AZURITE_HOST_VARIABLE])
+@pytest.mark.parametrize(
+    "variable", [EMULATOR_HOST_VARIABLE, AZURITE_HOST_VARIABLE, POSTGRES_HOST_VARIABLE]
+)
 @pytest.mark.parametrize(
     "host",
     [
         "",
         "myhub.servicebus.windows.net",
+        "mydb.postgres.database.azure.com",
+        "localhost,mydb",
+        "/var/run/postgresql",
         "localhost.",
         "sb://localhost",
         "localhost:5672",
@@ -70,6 +86,7 @@ def test_custom_hosts_change_nothing_else(host):
 def test_invalid_hosts_are_rejected(variable, host):
     with pytest.raises(SettingsError, match=variable):
         emulator({variable: host})
+        database({variable: host})
 
 
 def test_emulator_mode_never_reads_the_cloud_connection_strings():
@@ -84,3 +101,35 @@ def test_emulator_mode_never_reads_the_cloud_connection_strings():
 
     environ = Environ({EVENT_HUB_VARIABLE: "real", STORAGE_VARIABLE: "real"})
     assert emulator(environ) == emulator({})
+
+
+# PostgreSQL
+
+
+def test_database_defaults():
+    assert database({}) == DatabaseSettings(
+        host="127.0.0.1",
+        user="telemetry_consumer",
+        password_file=Path(".secrets/postgres/telemetry_consumer"),
+    )
+
+
+@pytest.mark.parametrize("host", ["localhost", "postgres", "172.21.0.3"])
+def test_database_host_and_password_file(host):
+    settings = database(
+        {POSTGRES_HOST_VARIABLE: host, POSTGRES_PASSWORD_FILE_VARIABLE: "/run/password"}
+    )
+    assert settings.host == host
+    assert settings.password_file == Path("/run/password")
+
+
+@pytest.mark.parametrize("variable", ["PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"])
+def test_libpq_variables_that_change_the_host_are_refused(variable):
+    with pytest.raises(SettingsError, match=variable):
+        database({variable: "10.0.0.4"})
+
+
+@pytest.mark.parametrize("role", DatabaseRole)
+def test_no_role_can_connect_in_cloud_mode_yet(role):
+    with pytest.raises(SettingsError, match="cloud mode is not supported yet"):
+        database_settings(IdentityMode.CLOUD, role, {})

@@ -16,13 +16,17 @@ HELM := helm --kube-context kind-$(CLUSTER)
 # The Compose service names, as pods see them.
 EMULATOR_HOST := eventhubs-emulator
 AZURITE_HOST := azurite
+POSTGRES_HOST := postgres
+HOST_VALUES = emulator.host=$(EMULATOR_HOST),emulator.azuriteHost=$(AZURITE_HOST),emulator.postgresHost=$(POSTGRES_HOST)
 DEPLOY_VALUES := --values deploy/kind/values.yaml
 
 # Unit tests only. No Docker needed.
 test:
 	uv run pytest
 
+# Never prints a password. Existing password files are kept.
 up:
+	uv run python scripts/create_postgres_passwords.py
 	$(COMPOSE) up --detach
 	@echo "Waiting for $(HEALTH_URL)"
 	@for attempt in $$(seq 60); do \
@@ -33,9 +37,12 @@ up:
 	$(COMPOSE) logs --tail 20 eventhubs-emulator >&2; \
 	exit 1
 	uv run python scripts/create_checkpoint_container.py
+	$(COMPOSE) up --detach --wait postgres
+	uv run python scripts/create_postgres_roles.py
+	uv run python -m telemetry_pipeline.migrate --mode emulator
 
-# --volumes also removes Azurite's data. The emulator loses its events when it
-# stops, so a checkpoint that survived would point at events that are gone.
+# --volumes also removes the data of PostgreSQL and Azurite. The emulator loses its
+# events when it stops, so a checkpoint that survived would point at events that are gone.
 # The kind node must leave the network first, or Compose cannot remove it.
 down:
 	@docker network disconnect telemetry-platform_default $(CLUSTER)-control-plane 2>/dev/null || true
@@ -52,7 +59,7 @@ image:
 chart:
 	helm lint --strict $(CHART) --set image.tag=lint
 	helm template telemetry-consumer $(CHART) $(DEPLOY_VALUES) --set image.tag=lint \
-		--set emulator.host=$(EMULATOR_HOST),emulator.azuriteHost=$(AZURITE_HOST) >/dev/null
+		--set $(HOST_VALUES) >/dev/null
 
 # Requires `make up`.
 cluster-up:
@@ -80,13 +87,17 @@ deploy: image cluster-network
 	$(KUBECTL) create namespace telemetry --dry-run=client --output yaml | $(KUBECTL) apply -f -
 	TELEMETRY_EMULATOR_HOST=$(EMULATOR_HOST) TELEMETRY_AZURITE_HOST=$(AZURITE_HOST) \
 		uv run python scripts/emulator_secret.py | $(KUBECTL) --namespace telemetry apply -f -
-	$(KUBECTL) --namespace telemetry apply -f deploy/kind/results-pvc.yaml
+	@# Only the consumer's password enters the cluster. kubectl reads the file itself.
+	$(KUBECTL) --namespace telemetry create secret generic telemetry-postgres \
+		--from-file=password=.secrets/postgres/telemetry_consumer \
+		--dry-run=client --output yaml | $(KUBECTL) apply --server-side -f -
+	uv run python -m telemetry_pipeline.migrate --mode emulator
 	tag=$$(docker image inspect $(IMAGE):dev --format '{{.Id}}' | cut -c8-19) && \
 	docker tag $(IMAGE):dev $(IMAGE):$$tag && \
 	kind load docker-image $(IMAGE):$$tag --name $(CLUSTER) && \
 	$(HELM) upgrade --install telemetry-consumer $(CHART) --namespace telemetry \
 		$(DEPLOY_VALUES) --set image.repository=$(IMAGE),image.tag=$$tag \
-		--set emulator.host=$(EMULATOR_HOST),emulator.azuriteHost=$(AZURITE_HOST) \
+		--set $(HOST_VALUES) \
 		--wait --timeout 3m
 
 # Requires `make up` and `make cluster-up`. Run `make deploy` afterwards to go back to

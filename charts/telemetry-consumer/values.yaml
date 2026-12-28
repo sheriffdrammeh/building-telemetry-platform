@@ -6,10 +6,17 @@ image:
 
 # cloud trusts only the identity that IoT Hub adds. emulator trusts a property that
 # any device can set, and can only connect to the hosts below.
+#
+# The consumer does not support cloud yet: the Azure pass adds the connection to
+# Azure Database for PostgreSQL.
 mode: cloud
 emulator:
   host: ""
   azuriteHost: ""
+  postgresHost: ""
+  # An existing Secret whose key "password" belongs to the role telemetry_consumer. It
+  # is mounted as a file, never passed as an environment variable.
+  postgresSecretName: ""
 
 auth:
   # connectionString or workloadIdentity.
@@ -46,16 +53,10 @@ scaling:
 
 liveness:
   # Must stay above 173 seconds, the longest a checkpoint can take during a storage
-  # outage before the SDK gives up. See ADR 002 before lowering it.
+  # outage before the SDK gives up. A database outage needs less, about 85 seconds. See
+  # ADR 002 and ADR 003 before lowering it.
   maxHeartbeatAgeSeconds: 240
 
 # Must exceed the consumer's own 60 second shutdown timeout, or Kubernetes kills it
 # before it has written its last checkpoints.
 terminationGracePeriodSeconds: 90
-
-# Where each pod writes <pod name>.jsonl. An emptyDir is lost with its pod, which is
-# only acceptable until the storage pass replaces these files. When the volume is
-# full, the pod is evicted and a new one continues from the checkpoint.
-resultsVolume:
-  emptyDir:
-    sizeLimit: 1Gi

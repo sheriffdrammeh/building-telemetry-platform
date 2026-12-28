@@ -10,3 +10,4 @@ deploy
 **/*.jsonl
 **/.env
 **/.env.*
+.secrets

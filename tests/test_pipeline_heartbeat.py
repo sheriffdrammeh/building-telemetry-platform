@@ -1,10 +1,12 @@
 """The heartbeat must tell a consumer without work from one that hangs."""
 
-import io
 import os
+import threading
 from typing import Any
 
+import psycopg
 import pytest
+from amqp_events import received_event
 from azure.core.exceptions import ServiceRequestError
 from azure.eventhub import CloseReason
 from azure.eventhub.extensions.checkpointstoreblob import BlobCheckpointStore
@@ -22,6 +24,9 @@ class Clock:
 
 
 class Partition:
+    fully_qualified_namespace = "localhost"
+    eventhub_name = "telemetry"
+
     def __init__(self, partition_id: str = "0") -> None:
         self.partition_id = partition_id
 
@@ -40,7 +45,7 @@ def beats() -> Beats:
 
 @pytest.fixture
 def subject(beats: Beats) -> EventProcessor:
-    return EventProcessor(IdentityMode.EMULATOR, io.StringIO(), beat=beats)
+    return EventProcessor(IdentityMode.EMULATOR, lambda batch: [], beat=beats)
 
 
 # The file
@@ -117,7 +122,7 @@ def test_load_balancing_does_not_hide_a_hung_receiver(subject, beats):
 
 
 def test_load_balancing_does_not_wait_for_a_hung_receiver(subject):
-    with subject._lock:  # The receiver hangs while it writes a result.
+    with subject._lock:  # The receiver hangs while it stores a batch.
         subject.on_load_balancing()  # Would deadlock if it needed the lock.
 
 
@@ -129,6 +134,51 @@ def test_receiving_corrects_a_close_that_arrives_after_a_new_claim(subject, beat
     subject.on_events(Partition(), [])
     subject.on_load_balancing()
     assert beats.count == 1
+
+
+# The database
+
+
+def test_every_failed_database_attempt_beats(beats):
+    errors = [psycopg.OperationalError("connection refused")] * 3
+    seen: list[int] = []
+
+    def store(batch: Any) -> list[str]:
+        if errors:
+            raise errors.pop()
+        return ["stored"] * len(batch)
+
+    subject = EventProcessor(
+        IdentityMode.EMULATOR,
+        store,
+        beat=beats,
+        wait=lambda seconds: seen.append(beats.count),
+    )
+    subject.on_events(Partition(), [received_event()])
+    assert seen == [2, 3, 4]  # One beat on arrival, then one per failed attempt.
+
+
+def test_a_hung_database_call_does_not_beat(beats):
+    called, release = threading.Event(), threading.Event()
+
+    def store(batch: Any) -> list[str]:
+        called.set()
+        assert release.wait(5)
+        return ["stored"] * len(batch)
+
+    subject = EventProcessor(IdentityMode.EMULATOR, store, beat=beats)
+    subject.on_partition_initialize(Partition())
+    receiver = threading.Thread(
+        target=subject.on_events, args=(Partition(), [received_event()])
+    )
+    receiver.start()
+    assert called.wait(5)
+    before = beats.count
+    subject.on_load_balancing()  # Continues on its own thread, and must not hide it.
+    assert beats.count == before
+    release.set()
+    receiver.join(5)
+    assert beats.count > before
 
 
 # The link to the SDK

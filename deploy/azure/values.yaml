@@ -1,7 +1,12 @@
 # PLACEHOLDERS for the Azure pass. Rendering fails until every empty value is set.
 #
 # Still to do in the Azure pass:
-# - The consumer itself only supports connection strings in cloud mode so far.
+# - The consumer exits in cloud mode: it cannot connect to Azure Database for PostgreSQL
+#   yet. That needs Entra authentication through Workload Identity, without a password,
+#   and TLS with sslmode=verify-full.
+# - The consumer itself only supports connection strings for Event Hubs and Storage.
+# - A Job that runs the migrations before each Helm upgrade, with its own identity.
+# - The retention job from ADR 003, with its own role.
 # - Every Azure name must be lowercase, or KEDA and the consumer use different
 #   checkpoint paths.
 mode: cloud

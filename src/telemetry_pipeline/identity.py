@@ -46,6 +46,9 @@ def authenticated_device_id(event: EventData, mode: IdentityMode) -> str:
 
     if not isinstance(value, bytes) or not value:
         raise IdentityError(f"{IDENTITY_KEY} is missing or not a string")
+    if b"\x00" in value:
+        # Never a real device id, and PostgreSQL cannot store it as text.
+        raise IdentityError(f"{IDENTITY_KEY} contains a NUL character")
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError as exc:

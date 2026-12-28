@@ -1,15 +1,14 @@
-"""Validate events from Event Hubs and record one result per event.
+"""Validate events from Event Hubs and store them in PostgreSQL.
 
-    uv run python -m telemetry_pipeline.consumer --mode emulator --output FILE
+    uv run python -m telemetry_pipeline.consumer --mode emulator
 
-Processing is at-least-once when the process crashes or restarts, as long as the
-checkpoint store and the output file remain available. A result is written and
-flushed before the checkpoint can move past its event, so a restart repeats the
-events since the last checkpoint instead of losing them. Removing those
-duplicates, by message_key, belongs to the storage pass.
+Delivery is at-least-once: a batch is committed before the checkpoint can move past
+it, so a restart repeats the events since the last checkpoint instead of losing them.
+Storage removes those repeats by message_key, so every message is stored once.
+Rejected messages go to the dead-letter table.
 
-This does not cover machine or power failure: results are flushed to the
-operating system, not forced to disk with fsync.
+While the database is unavailable, the consumer keeps retrying the same batch and
+writes no checkpoint for it.
 """
 
 import argparse
@@ -17,14 +16,18 @@ import json
 import logging
 import math
 import os
+import random
 import signal
 import sys
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
-from typing import Any, TextIO
+from typing import Any
+
+import psycopg
 
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 from azure.eventhub import (
@@ -37,25 +40,29 @@ from azure.eventhub.amqp import AmqpMessageBodyType
 from azure.eventhub.exceptions import EventHubError
 from azure.eventhub.extensions.checkpointstoreblob import BlobCheckpointStore
 
-from telemetry_core.validation import Rejection, message_key, validate
+from telemetry_core.validation import Rejection, validate
+from telemetry_pipeline.database import RETRYABLE_ERRORS, connect
 from telemetry_pipeline.heartbeat import Heartbeat
 from telemetry_pipeline.identity import (
     IdentityError,
     IdentityMode,
     authenticated_device_id,
 )
+from telemetry_pipeline.migrate import MigrationError
 from telemetry_pipeline.settings import (
     CHECKPOINT_CONTAINER,
     CONSUMER_GROUP,
     ConsumerSettings,
+    DatabaseRole,
     SettingsError,
     consumer_settings,
+    database_settings,
 )
+from telemetry_pipeline.storage import Received, Refusal, Source, Store
 
 # Recorded next to the reason codes from telemetry_core. The event itself lacks a
 # trusted identity, so it could not be validated at all.
 IDENTITY_ERROR = "identity_error"
-VALID = "valid"
 
 # Only used for partitions without a checkpoint; a saved checkpoint always takes
 # priority. Which one a new consumer group in Azure should use is decided in the
@@ -75,6 +82,7 @@ _MAX_WAIT_SECONDS = 0.5
 # A crashed consumer keeps its partitions for six times this long.
 LOAD_BALANCING_SECONDS = 10.0
 _SHUTDOWN_SECONDS = 60.0
+_MAX_BACKOFF_SECONDS = 30.0
 
 _log = logging.getLogger(__name__)
 
@@ -85,15 +93,25 @@ class ConsumerError(Exception):
 
 @dataclass
 class _Pending:
-    """Events in one partition whose results are flushed but not checkpointed."""
+    """Events in one partition that are committed but not checkpointed."""
 
     last_event: EventData
     count: int
     since: float
 
 
+def backoff_seconds(failures: int) -> float:
+    """1, 2, 4 ... up to 30 seconds, shortened at random by up to half.
+
+    The randomness keeps 16 consumers from returning at the same moment to a database
+    that has just recovered.
+    """
+    longest = min(_MAX_BACKOFF_SECONDS, 2.0 ** min(failures - 1, 10))
+    return longest * random.uniform(0.5, 1)
+
+
 class EventProcessor:
-    """Turns events into result lines, and decides when to checkpoint.
+    """Stores batches of events, and decides when to checkpoint.
 
     The SDK currently calls every partition from one thread. The lock means that
     this class does not depend on that.
@@ -102,13 +120,14 @@ class EventProcessor:
     def __init__(
         self,
         mode: IdentityMode,
-        output: TextIO,
+        store: Callable[[Sequence[Received]], list[str]],
         *,
         checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
         checkpoint_seconds: float = DEFAULT_CHECKPOINT_SECONDS,
         stop_after_events: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         beat: Callable[[], None] = lambda: None,
+        wait: Callable[[float], object] | None = None,
     ) -> None:
         self.counts: Counter[str] = Counter()
         self.stop = threading.Event()
@@ -116,7 +135,7 @@ class EventProcessor:
         # The last processed event of each partition, for caught_up().
         self.positions: dict[str, int] = {}
         self._mode = mode
-        self._output = output
+        self._store = store
         self._checkpoint_every = checkpoint_every
         self._checkpoint_seconds = checkpoint_seconds
         self._stop_after_events = stop_after_events
@@ -125,6 +144,8 @@ class EventProcessor:
         self._pending: dict[str, _Pending] = {}
         self._last_event_at = clock()
         self._beat = beat
+        # Ends early when the consumer has to stop.
+        self._wait = wait or self.stop.wait
         self._owned: set[str] = set()
 
     def idle_seconds(self) -> float:
@@ -137,24 +158,23 @@ class EventProcessor:
         self.stop.set()
 
     def on_events(self, context: PartitionContext, events: list[EventData]) -> None:
-        """Process events one by one. The list is empty for a quiet partition."""
+        """Store events as one batch. The list is empty for a quiet partition."""
         self._owned.add(context.partition_id)
         with self._lock:
             try:
                 self._beat()
-                for event in events:
-                    if self.stop.is_set():
-                        # The remaining events are neither recorded nor
-                        # checkpointed, so the next run gets them.
-                        return
-                    self._process(context, event)
-                    self._checkpoint_if_due(context)
-                    self._beat()
-                if not events and not self.stop.is_set():
-                    self._checkpoint_if_due(context)
+                if self.stop.is_set():
+                    # These events are neither stored nor checkpointed, so the next
+                    # run gets them.
+                    return
+                if self._stop_after_events is not None:
+                    events = events[: self._stop_after_events - self.counts.total()]
+                if events and not self._process(context, events):
+                    return
+                self._checkpoint_if_due(context)
             except Exception as exc:
-                # The SDK would log this and carry on. Without working output or
-                # checkpoints the only safe choice is to stop.
+                # The SDK would log this and carry on. After an error that a retry
+                # cannot fix, the only safe choice is to stop.
                 self.fail(exc)
 
     def on_partition_initialize(self, context: PartitionContext) -> None:
@@ -200,42 +220,85 @@ class EventProcessor:
             where = f"partition {context.partition_id}" if context else "load balancing"
             _log.warning("%s: %s", where, error)
 
-    def _process(self, context: PartitionContext, event: EventData) -> None:
-        result = self._evaluate(event)
-        line = result | {"partition": context.partition_id, "offset": event.offset}
-        self._output.write(json.dumps(line) + "\n")
-        self._output.flush()
+    def _process(self, context: PartitionContext, events: list[EventData]) -> bool:
+        """Store the events. False means that the consumer has to stop first."""
+        outcomes = self._store_with_retries(
+            [self._evaluate(context, event) for event in events]
+        )
+        if outcomes is None:
+            return False
 
-        # Only now may a checkpoint include this event.
+        # The batch is committed. Only now may a checkpoint include these events.
         now = self._clock()
         pending = self._pending.get(context.partition_id)
         if pending is None:
-            self._pending[context.partition_id] = _Pending(event, 1, now)
+            self._pending[context.partition_id] = _Pending(events[-1], len(events), now)
         else:
-            pending.last_event = event
-            pending.count += 1
+            pending.last_event = events[-1]
+            pending.count += len(events)
 
         self._last_event_at = now
-        self.positions[context.partition_id] = event.sequence_number
-        self.counts[result.get("reason", VALID)] += 1
+        self.positions[context.partition_id] = events[-1].sequence_number
+        self.counts.update(outcomes)
         if (
             self._stop_after_events is not None
             and self.counts.total() >= self._stop_after_events
         ):
             self.stop.set()
+        return True
 
-    def _evaluate(self, event: EventData) -> dict[str, Any]:
+    def _store_with_retries(self, batch: list[Received]) -> list[str] | None:
+        """Try until the batch is committed. None means that the consumer has to stop.
+
+        If the connection is lost during a commit, the outcome is unknown. Trying the
+        same batch again is safe, because everything in it is stored at most once.
+        """
+        failures = 0
+        while not self.stop.is_set():
+            try:
+                outcomes = self._store(batch)
+            except RETRYABLE_ERRORS as exc:
+                # A completed attempt is a sign of life, also when it failed:
+                # restarting the consumer would not repair the database. A call that
+                # hangs never gets here.
+                self._beat()
+                failures += 1
+                delay = backoff_seconds(failures)
+                _log.warning(
+                    "database attempt %d failed, next in %.0f s: %s",
+                    failures,
+                    delay,
+                    str(exc).strip(),
+                )
+                self._wait(delay)
+            else:
+                self._beat()
+                if failures:
+                    _log.warning("the database works again")
+                return outcomes
+        return None
+
+    def _evaluate(self, context: PartitionContext, event: EventData) -> Received:
+        payload = _body(event)
+        identity: str | None = None
         try:
             identity = authenticated_device_id(event, self._mode)
-        except IdentityError:
-            return {"reason": IDENTITY_ERROR}
-
-        # The broker's clock decides what counts as the future.
-        result = validate(_body(event), identity, now=event.enqueued_time)
-        if isinstance(result, Rejection):
-            return {"reason": result.reason}
-        device_id, boot_id, sequence_number = message_key(result)
-        return {"message_key": [device_id, str(boot_id), sequence_number]}
+        except IdentityError as exc:
+            verdict: Any = Refusal(IDENTITY_ERROR, str(exc))
+        else:
+            # The broker's clock decides what counts as the future.
+            verdict = validate(payload, identity, now=event.enqueued_time)
+            if isinstance(verdict, Rejection):
+                verdict = Refusal(verdict.reason.value, verdict.detail)
+        source = Source(
+            namespace=context.fully_qualified_namespace,
+            event_hub=context.eventhub_name,
+            partition_id=context.partition_id,
+            offset=event.offset,
+            sequence_number=event.sequence_number,
+            enqueued_at=event.enqueued_time,
+        )
+        return Received(source, payload, identity, verdict)
 
     def _checkpoint_if_due(self, context: PartitionContext) -> None:
         pending = self._pending.get(context.partition_id)
@@ -382,7 +445,7 @@ def run(
                 except Exception as exc:
                     processor.fail(exc)
 
-        # The receiver finishes its current event, and then on_partition_close
+        # The receiver finishes its current attempt, and then on_partition_close
         # writes the pending checkpoint of every partition.
         client.close()
         receiver.join(_SHUTDOWN_SECONDS)
@@ -413,8 +476,8 @@ def _positive_seconds(text: str) -> float:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="telemetry_pipeline.consumer",
-        description="Validate events from Event Hubs and write one JSONL result per "
-        "event. Runs until a stop condition, Ctrl+C or SIGTERM.",
+        description="Validate events from Event Hubs and store them in PostgreSQL. "
+        "Runs until a stop condition, Ctrl+C or SIGTERM.",
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -423,12 +486,6 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=list(IdentityMode),
         required=True,
         help="where to connect, and which metadata holds the trusted identity",
-    )
-    parser.add_argument(
-        "--output",
-        metavar="FILE",
-        required=True,
-        help="appended to, because a restart continues after the last checkpoint",
     )
     parser.add_argument(
         "--start-position",
@@ -463,8 +520,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--stop-after-events",
         type=_positive_int,
         metavar="N",
-        help="start a controlled shutdown once at least N events have been "
-        "processed; a few more may finish before it completes",
+        help="start a controlled shutdown once N events have been processed",
     )
     parser.add_argument(
         "--heartbeat-file",
@@ -482,6 +538,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     logging.getLogger("azure.eventhub").setLevel(logging.ERROR)
 
     try:
+        database = database_settings(args.mode, DatabaseRole.CONSUMER, os.environ)
         settings = consumer_settings(args.mode, os.environ)
         beat: Callable[[], None] = lambda: None
         if args.heartbeat_file:
@@ -497,11 +554,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                 checkpoint_store=store,
                 load_balancing_interval=LOAD_BALANCING_SECONDS,
             )
-            with client, open(args.output, "a", encoding="utf-8") as output:
+            with client, closing(Store(lambda: connect(database))) as storage:
                 client.get_partition_ids()  # Fail now if Event Hubs is unreachable.
+                try:
+                    storage.open()  # Fail now if the schema is too old.
+                except RETRYABLE_ERRORS as exc:
+                    # Not a reason to stop: the first batch is retried until it works.
+                    _log.warning("the database is unavailable: %s", str(exc).strip())
                 processor = EventProcessor(
                     args.mode,
-                    output,
+                    storage.write,
                     checkpoint_every=args.checkpoint_every,
                     checkpoint_seconds=args.checkpoint_seconds,
                     stop_after_events=args.stop_after_events,
@@ -521,7 +583,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                 finally:
                     counts = dict(sorted(processor.counts.items()))
                     print(json.dumps({"processed": processor.counts.total(), **counts}))
-    except (SettingsError, ConsumerError, EventHubError, OSError) as exc:
+    except (
+        SettingsError,
+        ConsumerError,
+        MigrationError,
+        EventHubError,
+        psycopg.Error,
+        OSError,
+    ) as exc:
         sys.exit(f"consumer: {exc}")
 
 

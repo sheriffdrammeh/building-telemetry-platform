@@ -1,7 +1,8 @@
 """KEDA scales the consumer in the local kind cluster. Run with `make test-scaling`.
 
 First the test proves that KEDA reads the checkpoints the consumer writes. Without
-that, KEDA would also scale up, but because it sees no progress at all.
+that, KEDA would also scale up, but because it sees no progress at all. A second test
+stops the database for three minutes.
 """
 
 import json
@@ -10,7 +11,7 @@ import re
 import subprocess
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,8 +21,10 @@ from typing import Any
 import pytest
 from azure.eventhub import EventData, EventHubProducerClient, parse_connection_string
 from azure.storage.blob import ContainerClient
+from database_access import connect_as, docker, start_postgres, stored_keys
 
 from telemetry_pipeline.consumer import LOAD_BALANCING_SECONDS
+from telemetry_pipeline.database import Connection
 from telemetry_pipeline.sender import read_messages, to_event
 from telemetry_pipeline.settings import (
     AZURITE_CONNECTION_STRING,
@@ -31,6 +34,7 @@ from telemetry_pipeline.settings import (
     EVENT_HUB,
     EVENT_HUB_VARIABLE,
     STORAGE_VARIABLE,
+    DatabaseRole,
 )
 
 pytestmark = pytest.mark.integration
@@ -269,19 +273,41 @@ def pods() -> list[str]:
     ]
 
 
-def results() -> Iterator[tuple[str, dict[str, Any]]]:
-    """Every result with the pod that wrote it, including pods that are gone."""
-    directory = "/var/local-path-provisioner/*_telemetry_telemetry-results"
-    script = f"cd {directory} && grep -H message_key *.jsonl"
-    done = subprocess.run(
-        ["docker", "exec", "telemetry-control-plane", "sh", "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    for line in done.stdout.splitlines():
-        file, _, result = line.partition(":")
-        yield file.removesuffix(".jsonl"), json.loads(result)
+def restarts() -> dict[str, int]:
+    """Container restarts per pod, by the pod's unique id."""
+    selector = f"app.kubernetes.io/instance={NAME}"
+    listed = json.loads(kubectl("get", "pods", "-l", selector, "--output", "json"))
+    return {
+        pod["metadata"]["uid"]: status["restartCount"]
+        for pod in listed["items"]
+        for status in pod["status"].get("containerStatuses", [])
+    }
+
+
+# The database, seen from the host
+
+
+@pytest.fixture
+def database() -> Iterator[Connection]:
+    with connect_as(DatabaseRole.MIGRATOR) as connection:
+        yield connection
+
+
+def count(database: Connection, table: str) -> int:
+    [(rows,)] = database.execute(f"SELECT count(*) FROM {table}")
+    return rows
+
+
+def sizes(database: Connection) -> dict[str, int]:
+    """Bytes used by the table and by each index on it."""
+    rows = database.execute("""
+        SELECT relname, pg_relation_size(oid) FROM pg_class
+        WHERE oid = 'measurements'::regclass OR oid IN (
+            SELECT indexrelid FROM pg_index WHERE indrelid = 'measurements'::regclass
+        )
+        ORDER BY relkind DESC, relname
+    """)
+    return dict(rows.fetchall())
 
 
 def owners(container: ContainerClient, host: str) -> dict[str, set[str]]:
@@ -350,7 +376,7 @@ def assert_same_checkpoints(
     return host
 
 
-def test_scaling(producer, container, mismatched_scaled_object, tmp_path):
+def test_scaling(producer, container, database, mismatched_scaled_object, tmp_path):
     host = assert_same_checkpoints(producer, container, tmp_path)
     # The proof that KEDA reads those blobs: it sees no lag. With another host it
     # counts every event, and yet reports that it is ready.
@@ -361,6 +387,8 @@ def test_scaling(producer, container, mismatched_scaled_object, tmp_path):
     print(f"lag 0; with a mismatched host it would be {lag(MISMATCH)}")
     wait_for("there is one pod", lambda: len(pods()) == 1, 120)
 
+    rows_before, sizes_before = count(database, "measurements"), sizes(database)
+    dead_before = count(database, "dead_letters")
     with paused_consumer():
         expected = send_new_messages(producer, tmp_path, BACKLOG)
     started = time.monotonic()
@@ -384,17 +412,40 @@ def test_scaling(producer, container, mismatched_scaled_object, tmp_path):
     assert len(most_owners) > 1
     print("partitions per owner:", sorted(map(sorted, most_owners.values())))
 
-    seen: Counter[Key] = Counter()
-    partitions: dict[str, set[str]] = defaultdict(set)
-    for pod, result in results():
-        key = tuple(result["message_key"])
-        if key in expected:
-            seen[key] += 1
-            partitions[pod].add(result["partition"])
-    missing = expected - seen.keys()
-    assert not missing, f"{len(missing)} of {len(expected)} messages were not processed"
-    assert len(partitions) > 1
-    print(
-        f"{len(seen)} messages processed by {len(partitions)} pods, "
-        f"at most {most_pods} at once; {seen.total() - len(seen)} duplicates"
-    )
+    # Exactly the messages that were sent: the count finds duplicates, the keys losses.
+    stored = count(database, "measurements") - rows_before
+    assert stored == len(expected) == 40_000
+    assert stored_keys(database, expected) == expected
+    assert count(database, "dead_letters") == dead_before
+    print(f"{stored} rows stored by at most {most_pods} pods at once, no dead letters")
+    for name, size in sizes(database).items():
+        grown = size - sizes_before[name]
+        print(f"{name}: {grown} bytes, {grown / stored:.1f} per row")
+
+
+def test_database_outage_does_not_restart_pods(producer, tmp_path):
+    wait_for("there is one pod", lambda: len(pods()) == 1 and lag(NAME) == 0, 180)
+    before = restarts()
+    docker("stop")
+    try:
+        expected = send_new_messages(producer, tmp_path, 10 * SENSORS)
+        wait_for("KEDA reports the messages", lambda: lag(NAME) == len(expected), 60)
+        # The probe allows 100 seconds in these test values, and restarts the pod after
+        # two failures, 30 seconds apart. Without heartbeats it would do so by now.
+        time.sleep(180)
+        assert lag(NAME) == len(expected)  # Still no checkpoint.
+        during = restarts()
+    finally:
+        start_postgres()
+    assert before.items() <= during.items()  # The same pod, not a replacement.
+    assert set(during.values()) == {0}
+
+    with connect_as(DatabaseRole.MIGRATOR) as connection:
+        wait_for(
+            "every row is stored",
+            lambda: stored_keys(connection, expected) == expected,
+            120,
+        )
+    wait_for("everything is checkpointed", lambda: lag(NAME) == 0, 60)
+    assert set(restarts().values()) == {0}
+    print(f"{len(expected)} rows stored after the outage, no pod restarted")

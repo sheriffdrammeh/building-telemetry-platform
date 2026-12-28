@@ -1,49 +1,66 @@
-import io
 import json
+import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
+import psycopg
 import pytest
 from amqp_events import received_event
 from azure.core.exceptions import ResourceNotFoundError, ServiceRequestError
 from azure.eventhub import CloseReason, EventData
 
+from telemetry_core.models import ValidMessage
+from telemetry_core.validation import message_key
 from telemetry_pipeline import consumer
 from telemetry_pipeline.consumer import (
     ConsumerError,
     EventProcessor,
+    backoff_seconds,
     caught_up,
     require_checkpoint_container,
     run,
 )
 from telemetry_pipeline.identity import IdentityMode
+from telemetry_pipeline.migrate import MigrationError
 from telemetry_pipeline.settings import consumer_settings
+from telemetry_pipeline.storage import STORED, Received, Refusal, Source
 
 NOW = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
 DEVICE_ID = "sensor-0001"
 BOOT_ID = "6f1c2b1e-8a57-4f0e-9d55-0c1f5b7f3a10"
 
 
-class Output(io.StringIO):
-    """Records writes and flushes in a log shared with the partitions."""
+class FakeStore:
+    """Records committed batches in a log shared with the partitions.
 
-    def __init__(self, log: list[Any]) -> None:
-        super().__init__()
-        self.log = log
+    The errors are raised by the first attempts, one each.
+    """
 
-    def write(self, text: str) -> int:
-        self.log.append(("write", json.loads(text)["offset"]))
-        return super().write(text)
+    def __init__(
+        self, log: list[Any] | None = None, errors: Sequence[Exception] = ()
+    ) -> None:
+        self.log = log if log is not None else []
+        self.errors = list(errors)
+        self.received: list[Received] = []
 
-    def flush(self) -> None:
-        self.log.append("flush")
-
-    def results(self) -> list[dict[str, Any]]:
-        return [json.loads(line) for line in self.getvalue().splitlines()]
+    def __call__(self, batch: Sequence[Received]) -> list[str]:
+        if self.errors:
+            raise self.errors.pop(0)
+        self.received += batch
+        self.log.append(("commit", [item.source.offset for item in batch]))
+        return [
+            item.verdict.reason if isinstance(item.verdict, Refusal) else STORED
+            for item in batch
+        ]
 
 
 class Partition:
     """The part of PartitionContext that the consumer uses."""
+
+    fully_qualified_namespace = "localhost"
+    eventhub_name = "telemetry"
 
     def __init__(self, partition_id: str = "0", log: list[Any] | None = None) -> None:
         self.partition_id = partition_id
@@ -92,53 +109,59 @@ def event(
     )
 
 
-def processor(output: io.StringIO | None = None, **options: Any) -> EventProcessor:
-    return EventProcessor(IdentityMode.EMULATOR, output or Output([]), **options)
+def processor(store: FakeStore | None = None, **options: Any) -> EventProcessor:
+    return EventProcessor(IdentityMode.EMULATOR, store or FakeStore(), **options)
 
 
-def process_one(received: EventData) -> dict[str, Any]:
-    output = Output([])
-    processor(output).on_events(Partition(), [received])
-    [result] = output.results()
+def process_one(received: EventData) -> Received:
+    store = FakeStore()
+    processor(store).on_events(Partition(), [received])
+    [result] = store.received
     return result
 
 
-# Results
+def reason(received: Received) -> str | None:
+    return received.verdict.reason if isinstance(received.verdict, Refusal) else None
+
+
+# What is handed to the database
 
 
 def test_valid_event():
-    assert process_one(event(offset=6)) == {
-        "message_key": [DEVICE_ID, BOOT_ID, 7],
-        "partition": "0",
-        "offset": "6",
-    }
+    result = process_one(event(offset=6))
+    assert isinstance(result.verdict, ValidMessage)
+    assert message_key(result.verdict) == (DEVICE_ID, UUID(BOOT_ID), 7)
 
 
-def test_rejected_event():
-    assert process_one(event(schema_version=2)) == {
-        "reason": "unsupported_schema_version",
-        "partition": "0",
-        "offset": "0",
-    }
+def test_rejected_event_keeps_everything_a_dead_letter_needs():
+    received = event(offset=3, schema_version=2)
+    result = process_one(received)
+    assert result.verdict == Refusal(
+        "unsupported_schema_version", "schema_version must be 1"
+    )
+    assert result.payload == b"".join(received.body)
+    assert result.authenticated_device_id == DEVICE_ID
+    assert result.source == Source("localhost", "telemetry", "0", "3", 3, NOW)
 
 
 def test_missing_identity_is_recorded_and_processing_continues():
-    output = Output([])
-    subject = processor(output)
-    subject.on_events(Partition(), [event(0, identity=None)])
-    subject.on_events(Partition(), [event(1)])
+    store = FakeStore()
+    subject = processor(store)
+    subject.on_events(Partition(), [event(0, identity=None), event(1)])
 
-    first, second = output.results()
-    assert first == {"reason": "identity_error", "partition": "0", "offset": "0"}
-    assert "message_key" in second
-    assert subject.counts == {"identity_error": 1, "valid": 1}
+    first, second = store.received
+    assert reason(first) == "identity_error"
+    assert first.authenticated_device_id is None
+    assert "is missing" in first.verdict.detail
+    assert reason(second) is None
+    assert subject.counts == {"identity_error": 1, "stored": 1}
     assert not subject.stop.is_set()
 
 
 def test_cloud_mode_does_not_accept_the_application_property():
-    output = Output([])
-    EventProcessor(IdentityMode.CLOUD, output).on_events(Partition(), [event()])
-    assert output.results()[0]["reason"] == "identity_error"
+    store = FakeStore()
+    EventProcessor(IdentityMode.CLOUD, store).on_events(Partition(), [event()])
+    assert reason(store.received[0]) == "identity_error"
 
 
 def test_body_that_is_not_binary_data_is_rejected_without_a_crash():
@@ -147,7 +170,7 @@ def test_body_that_is_not_binary_data_is_rejected_without_a_crash():
     value_event = EventData.from_bytes(b"\x00\x53\x77\xa1\x01x")
     value_event.raw_amqp_message.annotations = received.raw_amqp_message.annotations
     value_event.properties = received.properties
-    assert process_one(value_event)["reason"] == "invalid_json"
+    assert reason(process_one(value_event)) == "invalid_json"
 
 
 # Time semantics
@@ -155,50 +178,126 @@ def test_body_that_is_not_binary_data_is_rejected_without_a_crash():
 
 def test_clock_ahead_is_measured_against_the_enqueued_time():
     ahead = NOW + timedelta(minutes=6)
-    assert process_one(event(measured_at=ahead))["reason"] == "future_timestamp"
+    assert reason(process_one(event(measured_at=ahead))) == "future_timestamp"
     # The same message is fine if the broker received it later.
-    assert "message_key" in process_one(event(measured_at=ahead, enqueued_time=ahead))
+    assert reason(process_one(event(measured_at=ahead, enqueued_time=ahead))) is None
 
 
 def test_delayed_message_is_valid():
     delayed = event(measured_at=NOW - timedelta(minutes=15))
-    assert "message_key" in process_one(delayed)
+    assert reason(process_one(delayed)) is None
 
 
 # Checkpoint ordering
 
 
-def test_result_is_written_and_flushed_before_the_checkpoint():
+def test_batch_is_committed_before_the_checkpoint():
     log: list[Any] = []
-    subject = processor(Output(log), checkpoint_every=1)
-    subject.on_events(Partition(log=log), [event(0)])
-    assert log == [("write", "0"), "flush", ("checkpoint", "0")]
+    subject = processor(FakeStore(log), checkpoint_every=1)
+    subject.on_events(Partition(log=log), [event(0), event(1)])
+    assert log == [("commit", ["0", "1"]), ("checkpoint", "1")]
 
 
-def test_no_checkpoint_if_the_result_cannot_be_flushed():
-    class FullDisk(Output):
-        def flush(self) -> None:
-            raise OSError("disk full")
-
+def test_default_is_to_checkpoint_after_100_events():
     partition = Partition()
-    subject = processor(FullDisk([]), checkpoint_every=1)
+    subject = processor(clock=Clock())
+    subject.on_events(partition, [event(offset) for offset in range(99)])
+    assert partition.checkpoints == []
+    subject.on_events(partition, [event(99)])
+    assert partition.checkpoints == ["99"]
+
+
+# Database failures
+
+OUTAGE = psycopg.OperationalError("connection refused")
+
+
+def test_no_checkpoint_while_the_database_fails():
+    log: list[Any] = []
+    partition = Partition(log=log)
+    store = FakeStore(log, [OUTAGE] * 3)
+    during: list[list[str]] = []
+    subject = processor(
+        store,
+        checkpoint_every=1,
+        wait=lambda seconds: during.append(partition.checkpoints),
+    )
+    subject.on_events(partition, [event(0), event(1)])
+
+    assert during == [[], [], []]
+    # The same batch, once, and only then its checkpoint.
+    assert log == [("commit", ["0", "1"]), ("checkpoint", "1")]
+    assert subject.counts == {"stored": 2}
+
+
+def test_shutdown_during_an_outage_leaves_the_batch_for_the_next_run():
+    partition = Partition()
+    store = FakeStore()
+    subject = processor(store, wait=lambda seconds: subject.stop.set())
+    subject.on_events(partition, [event(0)])
+    store.errors = [OUTAGE]
+    subject.on_events(partition, [event(1)])
+    subject.on_partition_close(partition, CloseReason.SHUTDOWN)
+
+    assert partition.checkpoints == ["0"]  # Only what was committed.
+    assert subject.positions == {"0": 0}
+    assert subject.failure is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.errors.QueryCanceled("statement timeout"),
+        psycopg.errors.DeadlockDetected("deadlock"),
+        psycopg.errors.AdminShutdown("shutting down"),
+        psycopg.errors.ReadOnlySqlTransaction("failover"),
+        psycopg.errors.IdleInTransactionSessionTimeout("stalled"),
+    ],
+)
+def test_temporary_errors_are_retried(error):
+    store = FakeStore(errors=[error])
+    subject = processor(store, wait=lambda seconds: None)
+    subject.on_events(Partition(), [event(0)])
+    assert subject.counts == {"stored": 1}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.errors.InsufficientPrivilege("permission denied"),
+        psycopg.errors.UndefinedTable("no such table"),
+        psycopg.errors.CheckViolation("check"),
+        psycopg.DataError("NUL"),
+        MigrationError("schema version 0"),
+    ],
+)
+def test_permanent_errors_stop_the_consumer(error):
+    partition = Partition()
+    subject = processor(FakeStore(errors=[error]), checkpoint_every=1)
     subject.on_events(partition, [event(0)])
     subject.on_events(partition, [event(1)])
     subject.on_partition_close(partition, CloseReason.SHUTDOWN)
 
     assert partition.checkpoints == []
     assert subject.stop.is_set()
-    assert str(subject.failure) == "disk full"
+    assert subject.failure is error
 
 
-def test_default_is_not_to_checkpoint_after_every_event():
-    partition = Partition()
-    subject = processor(clock=Clock())
-    for offset in range(99):
-        subject.on_events(partition, [event(offset)])
-    assert partition.checkpoints == []
-    subject.on_events(partition, [event(99)])
-    assert partition.checkpoints == ["99"]
+def test_backoff_grows_to_the_cap(monkeypatch):
+    monkeypatch.setattr(consumer.random, "uniform", lambda low, high: high)
+    assert [backoff_seconds(n) for n in range(1, 8)] == [1, 2, 4, 8, 16, 30, 30]
+    assert backoff_seconds(100_000) == 30
+    monkeypatch.setattr(consumer.random, "uniform", lambda low, high: low)
+    assert backoff_seconds(1) == 0.5
+
+
+def test_shutdown_ends_the_backoff_at_once():
+    subject = processor(FakeStore(errors=[OUTAGE] * 100))
+    receiver = threading.Thread(target=subject.on_events, args=(Partition(), [event(0)]))
+    receiver.start()
+    subject.stop.set()
+    receiver.join(5)
+    assert not receiver.is_alive()
 
 
 def test_checkpoint_count_is_per_partition():
@@ -266,14 +365,14 @@ def test_checkpoint_failure_stops_the_consumer():
 
 
 def test_events_after_the_stop_are_left_for_the_next_run():
-    output = Output([])
+    store = FakeStore()
     partition = Partition()
-    subject = processor(output, stop_after_events=2)
+    subject = processor(store, stop_after_events=2)
     subject.on_events(partition, [event(offset) for offset in range(4)])
     subject.on_events(partition, [event(4)])
     subject.on_partition_close(partition, CloseReason.SHUTDOWN)
 
-    assert [result["offset"] for result in output.results()] == ["0", "1"]
+    assert [item.source.offset for item in store.received] == ["0", "1"]
     assert partition.checkpoints == ["1"]
 
 
@@ -433,5 +532,12 @@ def test_missing_or_unreachable_container_is_a_clear_startup_error(error, messag
 
 def test_mode_has_no_default(capsys):
     with pytest.raises(SystemExit):
-        consumer.main(["--output", "results.jsonl"])
+        consumer.main([])
     assert "--mode" in capsys.readouterr().err
+
+
+def test_cloud_mode_is_not_supported_yet(monkeypatch):
+    # Even with complete settings, it must stop before it connects to anything.
+    monkeypatch.setattr(consumer, "consumer_settings", None)
+    with pytest.raises(SystemExit, match="cloud mode is not supported yet"):
+        consumer.main(["--mode", "cloud"])

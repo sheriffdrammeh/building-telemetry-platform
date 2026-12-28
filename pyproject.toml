@@ -7,6 +7,7 @@ requires-python = ">=3.13"
 dependencies = [
     "azure-eventhub>=5.15.1",
     "azure-eventhub-checkpointstoreblob>=1.2.0",
+    "psycopg[binary]==3.3.11",
     "pydantic>=2.14.4",
 ]
 
@@ -22,6 +23,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 # Integration tests need Docker, so they only run with -m integration.
 addopts = "--strict-markers -m 'not integration'"
 markers = ["integration: needs the containers from `make up`"]

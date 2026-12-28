@@ -4,6 +4,8 @@ import ipaddress
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
 
 from azure.eventhub import parse_connection_string
 
@@ -16,6 +18,14 @@ CHECKPOINT_CONTAINER = f"checkpoints-{CONSUMER_GROUP}"
 
 DEFAULT_EMULATOR_HOST = "localhost"
 DEFAULT_AZURITE_HOST = "127.0.0.1"
+DEFAULT_POSTGRES_HOST = "127.0.0.1"
+
+POSTGRES_DATABASE = "telemetry"
+# The same port in the container and on the host. Not 5432, which another local
+# PostgreSQL often uses already.
+POSTGRES_PORT = 15432
+# `make up` creates one password file per role here, named after the role.
+POSTGRES_PASSWORD_DIRECTORY = Path(".secrets/postgres")
 
 
 # These are not secrets. Microsoft publishes them for its local emulators, and
@@ -47,6 +57,13 @@ AZURITE_CONNECTION_STRING = _azurite_connection_string(DEFAULT_AZURITE_HOST)
 # string.
 EMULATOR_HOST_VARIABLE = "TELEMETRY_EMULATOR_HOST"
 AZURITE_HOST_VARIABLE = "TELEMETRY_AZURITE_HOST"
+POSTGRES_HOST_VARIABLE = "TELEMETRY_POSTGRES_HOST"
+# The path of a file, never the password itself: environment variables are easily
+# printed, and child processes inherit them.
+POSTGRES_PASSWORD_FILE_VARIABLE = "TELEMETRY_POSTGRES_PASSWORD_FILE"
+
+# libpq reads these by itself, and they would override the host checked here.
+_LIBPQ_HOST_VARIABLES = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")
 
 # One DNS label: without a dot it cannot name an Azure service. Lowercase, because
 # the checkpoint path is lowercased by this SDK but not by KEDA. It starts with a
@@ -70,6 +87,42 @@ class ConsumerSettings:
     storage_connection: str = field(repr=False)
     namespace: str
     event_hub: str
+
+
+class DatabaseRole(StrEnum):
+    """PostgreSQL roles. Each program connects as exactly one of them."""
+
+    MIGRATOR = "telemetry_migrator"
+    CONSUMER = "telemetry_consumer"
+    REPLAY = "telemetry_replay"
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    host: str
+    user: str
+    password_file: Path
+
+
+def database_settings(
+    mode: IdentityMode, role: DatabaseRole, environ: Mapping[str, str]
+) -> DatabaseSettings:
+    if mode is not IdentityMode.EMULATOR:
+        raise SettingsError(
+            f"{mode} mode is not supported yet: the Azure pass adds the connection to "
+            "Azure Database for PostgreSQL. Use --mode emulator."
+        )
+    for variable in _LIBPQ_HOST_VARIABLES:
+        if variable in environ:
+            raise SettingsError(
+                f"unset {variable}: it could send emulator mode to another server"
+            )
+    file = environ.get(POSTGRES_PASSWORD_FILE_VARIABLE)
+    return DatabaseSettings(
+        host=_local_host(environ, POSTGRES_HOST_VARIABLE, DEFAULT_POSTGRES_HOST),
+        user=role.value,
+        password_file=Path(file) if file else POSTGRES_PASSWORD_DIRECTORY / role.value,
+    )
 
 
 def consumer_settings(

@@ -23,7 +23,7 @@ The consumer touches a heartbeat file, and the probe checks its age. Only the co
 
 Load balancing runs on another thread and continues when the receiver hangs. That is why it does not count while the consumer owns a partition.
 
-A failed attempt to receive or to balance also counts. Restarting the consumer would not repair an outage.
+A failed attempt to receive, to balance or to store also counts. Restarting the consumer would not repair an outage. A database call that hangs is state 3. [ADR 003](adr-003-storage-and-dead-letters.md) describes the retries.
 
 **Trade-offs**
 
@@ -34,7 +34,7 @@ A failed attempt to receive or to balance also counts. Restarting the consumer w
 
 | Value | Reason |
 |---|---|
-| Maximum age 240 s | The longest legitimate silence is one checkpoint during a storage outage: 4 attempts of 20 s to connect, plus up to 93 s of waiting between them, so 173 s. After that the consumer stops by itself. A failing Event Hubs connection takes 1 s per attempt. A reassignment is covered by the load-balancing rounds, so the 60 s ownership expiry does not matter here. |
+| Maximum age 240 s | The longest legitimate silence is one checkpoint during a storage outage: 4 attempts of 20 s to connect, plus up to 93 s of waiting between them, so 173 s. After that the consumer stops by itself. A failing Event Hubs connection takes 1 s per attempt. A reassignment is covered by the load-balancing rounds, so the 60 s ownership expiry does not matter here. A database outage is silent for about 85 s at most, and the heartbeat is updated between storing and checkpointing, so the two do not add up. |
 | `periodSeconds` 30, `failureThreshold` 2 | The age limit already provides the patience. The second check only guards against a probe that fails by itself. |
 | `initialDelaySeconds` 10 | Time for Python to start and replace the file of a previous container in the same pod. |
 | Grace period after a failed probe: 10 s | A hung consumer cannot shut down cleanly. |
@@ -56,5 +56,5 @@ Measured in kind:
 
 ## Consequences
 
-- Each pod writes its results to its own volume, which is lost with the pod. This is only acceptable until the storage pass.
-- The consumer supports only connection strings in cloud mode. The chart can already configure Workload Identity, but the consumer needs a change in the Azure pass.
+- KEDA scales up during a database outage, because the number of unprocessed events grows. The extra consumers cannot help, but each uses only one connection.
+- The consumer does not support cloud mode until the Azure pass. The chart can already configure Workload Identity, but the consumer needs a change to use it.

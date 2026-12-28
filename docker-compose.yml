@@ -1,5 +1,6 @@
 # Local development only. Always start this through `make up`, which stops
-# Compose from loading a .env file and creates the checkpoint container.
+# Compose from loading a .env file and creates the passwords, the checkpoint container
+# and the database schema.
 name: telemetry-platform
 
 services:
@@ -29,3 +30,33 @@ services:
     ports:
       - "127.0.0.1:5672:5672" # AMQP
       - "127.0.0.1:5300:5300" # Health check
+
+  # The newest version that Azure Database for PostgreSQL Flexible Server supports
+  # outside preview. Pinned by digest, because the tag is rebuilt.
+  postgres:
+    image: postgres:18.7-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    environment:
+      POSTGRES_DB: telemetry
+      # Only used when the volume is empty.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-superuser
+      # The server's port too, so that it is the same inside and outside Docker.
+      PGPORT: "15432"
+    secrets:
+      - postgres-superuser
+    volumes:
+      - postgres-data:/var/lib/postgresql # Since version 18, not .../data.
+    ports:
+      - "127.0.0.1:15432:15432" # Containers and pods use the Docker network instead.
+    healthcheck:
+      # Over TCP: during the first start, a temporary server listens on a socket only.
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "postgres"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+volumes:
+  postgres-data:
+
+secrets:
+  postgres-superuser:
+    file: ./.secrets/postgres/postgres

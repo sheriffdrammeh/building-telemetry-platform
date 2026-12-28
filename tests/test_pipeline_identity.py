@@ -54,6 +54,14 @@ def test_missing_or_empty_identity_is_an_identity_error(mode):
             authenticated_device_id(event, mode)
 
 
+@pytest.mark.parametrize("mode", IdentityMode)
+def test_identity_with_a_nul_character_is_an_identity_error(mode):
+    # PostgreSQL cannot store it, so it would otherwise stop the consumer.
+    event = received_event(trusted_id="sensor\x00", application_id="sensor\x00")
+    with pytest.raises(IdentityError):
+        authenticated_device_id(event, mode)
+
+
 def test_mode_is_required_and_must_be_known():
     event = received_event(trusted_id="sensor-0001", application_id="sensor-0001")
     with pytest.raises(TypeError):

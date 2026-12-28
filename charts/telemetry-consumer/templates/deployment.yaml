@@ -42,18 +42,17 @@ spec:
           image: "{{ .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}"
           args:
             - --mode={{ .Values.mode }}
-            - --output=/results/$(POD_NAME).jsonl
             - --heartbeat-file=/run/heartbeat/beat
           env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
             {{- if eq .Values.mode "emulator" }}
             - name: TELEMETRY_EMULATOR_HOST
               value: {{ required "emulator.host is required" .Values.emulator.host | quote }}
             - name: TELEMETRY_AZURITE_HOST
               value: {{ required "emulator.azuriteHost is required" .Values.emulator.azuriteHost | quote }}
+            - name: TELEMETRY_POSTGRES_HOST
+              value: {{ required "emulator.postgresHost is required" .Values.emulator.postgresHost | quote }}
+            - name: TELEMETRY_POSTGRES_PASSWORD_FILE
+              value: /run/secrets/postgres/password
             {{- else if eq .Values.auth.type "connectionString" }}
             {{- range list "TELEMETRY_EVENTHUB_CONNECTION_STRING" "TELEMETRY_STORAGE_CONNECTION_STRING" }}
             - name: {{ . }}
@@ -84,14 +83,22 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
-            - name: results
-              mountPath: /results
             - name: heartbeat
               mountPath: /run/heartbeat
+            {{- if eq .Values.mode "emulator" }}
+            - name: postgres-password
+              mountPath: /run/secrets/postgres
+              readOnly: true
+            {{- end }}
       volumes:
-        - name: results
-          {{- toYaml .Values.resultsVolume | nindent 10 }}
         - name: heartbeat
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        {{- if eq .Values.mode "emulator" }}
+        - name: postgres-password
+          secret:
+            secretName: {{ required "emulator.postgresSecretName is required" .Values.emulator.postgresSecretName }}
+            # Readable by the group of the pod's fsGroup, not by everyone.
+            defaultMode: 0440
+        {{- end }}

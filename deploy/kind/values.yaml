@@ -1,10 +1,6 @@
-# Local kind cluster. `make deploy` adds the image and the emulator hosts.
+# Local kind cluster. `make deploy` adds the image and the hosts.
 mode: emulator
+emulator:
+  postgresSecretName: telemetry-postgres # Created by `make deploy`, never committed.
 auth:
   secretName: telemetry-emulator # Created by `make deploy`, never committed.
-# Outlives the pods, so that the scaling test can still read the results of pods that
-# were scaled down.
-resultsVolume:
-  emptyDir: null # Helm would otherwise merge the default into this volume.
-  persistentVolumeClaim:
-    claimName: telemetry-results
