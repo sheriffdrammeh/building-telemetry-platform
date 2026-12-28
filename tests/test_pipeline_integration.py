@@ -18,6 +18,7 @@ import time
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,11 +107,15 @@ class Checkpoints:
         is_empty is not enough to tell: it is also true when all events have
         expired, and the emulator can still deliver those for a short while.
         """
-        with EventHubConsumerClient.from_connection_string(
-            EMULATOR_CONNECTION_STRING, consumer_group=group, eventhub_name=EVENT_HUB
-        ) as client:
-            for partition in client.get_partition_ids():
-                end = client.get_partition_properties(partition)
+        with (
+            EventHubConsumerClient.from_connection_string(
+                EMULATOR_CONNECTION_STRING, consumer_group=group, eventhub_name=EVENT_HUB
+            ) as client,
+            ThreadPoolExecutor(8) as pool,  # Each question takes half a second.
+        ):
+            partitions = client.get_partition_ids()
+            ends = pool.map(client.get_partition_properties, partitions)
+            for partition, end in zip(partitions, ends, strict=True):
                 if end["last_enqueued_sequence_number"] >= 0:
                     self.save(
                         partition,

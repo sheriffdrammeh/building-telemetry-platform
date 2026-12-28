@@ -8,6 +8,7 @@ from datetime import datetime
 
 from telemetry_sim.faults import ConfigError, parse_faults
 from telemetry_sim.output import write_jsonl
+from telemetry_sim.scenarios import parse_scenarios, write_answer_key
 from telemetry_sim.sensor import format_timestamp
 from telemetry_sim.simulator import DEFAULT_INTERVAL, DEFAULT_START, run
 
@@ -53,6 +54,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="repeatable; a decimal is a rate (duplicate=0.01), "
         "a number with x is an exact count (duplicate=5x)",
     )
+    parser.add_argument(
+        "--scenario",
+        action="append",
+        default=[],
+        metavar="TYPE=COUNT",
+        help="repeatable; offline=2x lets 2 sensors be silent for 45 to 60 minutes, "
+        "co2_high=2x gives 2 rooms high CO2 for 20 to 40 minutes",
+    )
+    parser.add_argument(
+        "--answer-key",
+        metavar="FILE",
+        help="write the episodes of the scenarios here; for tests only",
+    )
     return parser
 
 
@@ -67,10 +81,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             interval=args.interval,
             start=args.start,
             faults=parse_faults(args.fault),
+            scenarios=parse_scenarios(args.scenario),
         )
     except ConfigError as exc:
         parser.error(str(exc))
 
+    if args.answer_key is not None:
+        try:
+            with open(args.answer_key, "w", encoding="utf-8", newline="\n") as file:
+                write_answer_key(result.episodes, file)
+        except OSError as exc:
+            parser.error(f"cannot write {args.answer_key}: {exc.strerror}")
     if args.output is None:
         write_jsonl(result.lines, sys.stdout)
         sys.stdout.flush()

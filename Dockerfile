@@ -20,4 +20,5 @@ ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1
 # A number, because Kubernetes cannot check runAsNonRoot against a user name.
 USER 10001:10001
+# The storage consumer. The chart replaces it for the alerting consumer.
 ENTRYPOINT ["python", "-m", "telemetry_pipeline.consumer"]

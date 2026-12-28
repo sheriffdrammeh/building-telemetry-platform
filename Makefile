@@ -19,6 +19,7 @@ AZURITE_HOST := azurite
 POSTGRES_HOST := postgres
 HOST_VALUES = emulator.host=$(EMULATOR_HOST),emulator.azuriteHost=$(AZURITE_HOST),emulator.postgresHost=$(POSTGRES_HOST)
 DEPLOY_VALUES := --values deploy/kind/values.yaml
+ALERTING_VALUES := --values deploy/kind/values-alerting.yaml
 
 # Unit tests only. No Docker needed.
 test:
@@ -48,7 +49,7 @@ down:
 	@docker network disconnect telemetry-platform_default $(CLUSTER)-control-plane 2>/dev/null || true
 	$(COMPOSE) down --volumes
 
-# Requires `make up`, and no consumer in the cluster: both use the same consumer group.
+# Requires `make up`, and no consumer in the cluster: they use the same consumer groups.
 test-integration:
 	uv run pytest -m integration --ignore tests/scaling
 
@@ -60,6 +61,8 @@ chart:
 	helm lint --strict $(CHART) --set image.tag=lint
 	helm template telemetry-consumer $(CHART) $(DEPLOY_VALUES) --set image.tag=lint \
 		--set $(HOST_VALUES) >/dev/null
+	helm template telemetry-alerting $(CHART) $(DEPLOY_VALUES) $(ALERTING_VALUES) \
+		--set image.tag=lint --set $(HOST_VALUES) >/dev/null
 
 # Requires `make up`.
 cluster-up:
@@ -87,9 +90,13 @@ deploy: image cluster-network
 	$(KUBECTL) create namespace telemetry --dry-run=client --output yaml | $(KUBECTL) apply -f -
 	TELEMETRY_EMULATOR_HOST=$(EMULATOR_HOST) TELEMETRY_AZURITE_HOST=$(AZURITE_HOST) \
 		uv run python scripts/emulator_secret.py | $(KUBECTL) --namespace telemetry apply -f -
-	@# Only the consumer's password enters the cluster. kubectl reads the file itself.
+	@# Only the passwords of the two consumers enter the cluster, each in its own Secret.
+	@# kubectl reads the files itself.
 	$(KUBECTL) --namespace telemetry create secret generic telemetry-postgres \
 		--from-file=password=.secrets/postgres/telemetry_consumer \
+		--dry-run=client --output yaml | $(KUBECTL) apply --server-side -f -
+	$(KUBECTL) --namespace telemetry create secret generic telemetry-postgres-alerting \
+		--from-file=password=.secrets/postgres/telemetry_alerting \
 		--dry-run=client --output yaml | $(KUBECTL) apply --server-side -f -
 	uv run python -m telemetry_pipeline.migrate --mode emulator
 	tag=$$(docker image inspect $(IMAGE):dev --format '{{.Id}}' | cut -c8-19) && \
@@ -98,6 +105,10 @@ deploy: image cluster-network
 	$(HELM) upgrade --install telemetry-consumer $(CHART) --namespace telemetry \
 		$(DEPLOY_VALUES) --set image.repository=$(IMAGE),image.tag=$$tag \
 		--set $(HOST_VALUES) \
+		--wait --timeout 3m && \
+	$(HELM) upgrade --install telemetry-alerting $(CHART) --namespace telemetry \
+		$(DEPLOY_VALUES) $(ALERTING_VALUES) \
+		--set image.repository=$(IMAGE),image.tag=$$tag --set $(HOST_VALUES) \
 		--wait --timeout 3m
 
 # Requires `make up` and `make cluster-up`. Run `make deploy` afterwards to go back to

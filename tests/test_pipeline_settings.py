@@ -4,8 +4,10 @@ import pytest
 
 from telemetry_pipeline.identity import IdentityMode
 from telemetry_pipeline.settings import (
+    ALERTING_CONSUMER_GROUP,
     AZURITE_CONNECTION_STRING,
     AZURITE_HOST_VARIABLE,
+    CONSUMER_GROUP,
     EMULATOR_CONNECTION_STRING,
     EMULATOR_HOST_VARIABLE,
     EVENT_HUB_VARIABLE,
@@ -16,6 +18,7 @@ from telemetry_pipeline.settings import (
     DatabaseRole,
     DatabaseSettings,
     SettingsError,
+    checkpoint_container,
     consumer_settings,
     database_settings,
 )
@@ -133,3 +136,12 @@ def test_libpq_variables_that_change_the_host_are_refused(variable):
 def test_no_role_can_connect_in_cloud_mode_yet(role):
     with pytest.raises(SettingsError, match="cloud mode is not supported yet"):
         database_settings(IdentityMode.CLOUD, role, {})
+
+
+def test_each_consumer_has_its_own_group_and_checkpoints():
+    storage = consumer_settings(IdentityMode.EMULATOR, {})
+    alerting = consumer_settings(IdentityMode.EMULATOR, {}, ALERTING_CONSUMER_GROUP)
+    assert storage.consumer_group == CONSUMER_GROUP == "processing"
+    assert alerting.consumer_group == "alerting"
+    names = [checkpoint_container(s.consumer_group) for s in (storage, alerting)]
+    assert names == ["checkpoints-processing", "checkpoints-alerting"]

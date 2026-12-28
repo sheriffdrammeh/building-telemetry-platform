@@ -42,11 +42,11 @@ spec:
       authenticationRef:
         name: {{ .Release.Name }}
       metadata:
-        # These three are fixed in the consumer's code. If they or the namespace host
+        # These must match the consumer's code. If they or the namespace host
         # differ, KEDA finds no checkpoints, counts every event as unprocessed and
         # scales up, while this ScaledObject still reports Ready.
-        consumerGroup: processing
-        blobContainer: checkpoints-processing
+        consumerGroup: {{ .Values.consumer.group }}
+        blobContainer: checkpoints-{{ .Values.consumer.group }}
         checkpointStrategy: blobMetadata
         unprocessedEventThreshold: {{ .Values.scaling.unprocessedEventThreshold | quote }}
         {{- if eq .Values.auth.type "workloadIdentity" }}

@@ -41,6 +41,8 @@ A failed attempt to receive, to balance or to store also counts. Restarting the 
 
 A hung consumer is restarted after about 5 minutes. That is slow on purpose: other pods take over its partitions after 60 seconds, and Event Hubs keeps the events. A storage server that accepts connections but never answers can exceed 240 seconds. The restart then costs some duplicates, but no events.
 
+The alerting consumer has the same probe. [ADR 004](adr-004-alerting.md) has its calculation, and describes how one busy partition can hold up the others.
+
 **Shutdown**
 
 - `terminationGracePeriodSeconds` is 90, more than the consumer's own 60 second shutdown timeout, so that it can write its last checkpoints.

@@ -1,8 +1,9 @@
-"""KEDA scales the consumer in the local kind cluster. Run with `make test-scaling`.
+"""KEDA scales the consumers in the local kind cluster. Run with `make test-scaling`.
 
 First the test proves that KEDA reads the checkpoints the consumer writes. Without
-that, KEDA would also scale up, but because it sees no progress at all. A second test
-stops the database for three minutes.
+that, KEDA would also scale up, but because it sees no progress at all. The second test
+does the same with the alerting consumer, whose alerts must not depend on which pod has a
+partition. The last one stops the database for more than three minutes.
 """
 
 import json
@@ -11,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,8 +27,9 @@ from database_access import connect_as, docker, start_postgres, stored_keys
 
 from telemetry_pipeline.consumer import LOAD_BALANCING_SECONDS
 from telemetry_pipeline.database import Connection
-from telemetry_pipeline.sender import read_messages, to_event
+from telemetry_pipeline.sender import Message, read_messages, to_event
 from telemetry_pipeline.settings import (
+    ALERTING_CONSUMER_GROUP,
     AZURITE_CONNECTION_STRING,
     CHECKPOINT_CONTAINER,
     CONSUMER_GROUP,
@@ -35,11 +38,13 @@ from telemetry_pipeline.settings import (
     EVENT_HUB_VARIABLE,
     STORAGE_VARIABLE,
     DatabaseRole,
+    checkpoint_container,
 )
 
 pytestmark = pytest.mark.integration
 
 NAME = "telemetry-consumer"
+ALERTING = "telemetry-alerting"
 MISMATCH = "host-mismatch"
 PARTITIONS = 16
 SENSORS = 200
@@ -125,28 +130,35 @@ def send_new_messages(
             keys.add((body["device_id"], body["boot_id"], body["sequence_number"]))
     assert len(keys) == count
     assert len(by_partition) == PARTITIONS
+    send_evenly(producer, by_partition)
+    print(f"sent {count} messages, simulator seed {seed}")
+    return keys
 
+
+def send_evenly(
+    producer: EventHubProducerClient, by_partition: dict[str, list[EventData]]
+) -> None:
+    """A few events to each partition in turn, not faster than the emulator accepts."""
+    longest = max(map(len, by_partition.values()))
     started, sent, size = time.monotonic(), 0, 100
-    for first in range(0, count // PARTITIONS + size, size):
+    for first in range(0, longest, size):
         for partition, events in by_partition.items():
             if chunk := events[first : first + size]:
                 producer.send_batch(chunk, partition_id=partition)
                 sent += len(chunk)
                 due = started + sent / SEND_PER_SECOND
                 time.sleep(max(0, due - time.monotonic()))
-    assert sent == count
-    print(f"sent {count} messages, simulator seed {seed}")
-    return keys
+    assert sent == sum(map(len, by_partition.values()))
 
 
 # KEDA
 
 
-def lag(scaled_object: str) -> int:
+def lag(scaled_object: str, group: str = CONSUMER_GROUP) -> int:
     """The value that KEDA gives to the autoscaler."""
     path = (
         "/apis/external.metrics.k8s.io/v1beta1/namespaces/telemetry/"
-        "s0-azure-eventhub-processing"
+        f"s0-azure-eventhub-{group}"
         f"?labelSelector=scaledobject.keda.sh%2Fname%3D{scaled_object}"
     )
     [item] = json.loads(kubectl("get", "--raw", path))["items"]
@@ -248,23 +260,23 @@ def mismatched_scaled_object() -> Iterator[None]:
 
 
 @contextmanager
-def paused_consumer() -> Iterator[None]:
+def paused_consumer(name: str = NAME) -> Iterator[None]:
     """Like an outage: no consumer runs, so the events pile up."""
     annotation = "autoscaling.keda.sh/paused-replicas"
-    kubectl("annotate", "scaledobject", NAME, f"{annotation}=0", "--overwrite")
+    kubectl("annotate", "scaledobject", name, f"{annotation}=0", "--overwrite")
     try:
-        wait_for("the consumer has stopped", lambda: not pods(), 60)
+        wait_for("the consumer has stopped", lambda: not pods(name), 60)
         yield
     finally:
-        kubectl("annotate", "scaledobject", NAME, f"{annotation}-")
+        kubectl("annotate", "scaledobject", name, f"{annotation}-")
 
 
 # The consumer pods
 
 
-def pods() -> list[str]:
+def pods(name: str = NAME) -> list[str]:
     """Pods that are not being deleted."""
-    selector = f"app.kubernetes.io/instance={NAME}"
+    selector = f"app.kubernetes.io/instance={name}"
     listed = json.loads(kubectl("get", "pods", "-l", selector, "--output", "json"))
     return [
         pod["metadata"]["name"]
@@ -274,8 +286,8 @@ def pods() -> list[str]:
 
 
 def restarts() -> dict[str, int]:
-    """Container restarts per pod, by the pod's unique id."""
-    selector = f"app.kubernetes.io/instance={NAME}"
+    """Container restarts per pod of both consumers, by the pod's unique id."""
+    selector = f"app.kubernetes.io/instance in ({NAME},{ALERTING})"
     listed = json.loads(kubectl("get", "pods", "-l", selector, "--output", "json"))
     return {
         pod["metadata"]["uid"]: status["restartCount"]
@@ -310,9 +322,11 @@ def sizes(database: Connection) -> dict[str, int]:
     return dict(rows.fetchall())
 
 
-def owners(container: ContainerClient, host: str) -> dict[str, set[str]]:
+def owners(
+    container: ContainerClient, host: str, group: str = CONSUMER_GROUP
+) -> dict[str, set[str]]:
     """Partitions per consumer, from the ownership records that have not expired."""
-    prefix = f"{host}/{EVENT_HUB}/{CONSUMER_GROUP}/ownership/"
+    prefix = f"{host}/{EVENT_HUB}/{group}/ownership/"
     oldest = datetime.now(UTC) - OWNERSHIP_EXPIRY
     owned: dict[str, set[str]] = defaultdict(set)
     for blob in container.list_blobs(name_starts_with=prefix, include=["metadata"]):
@@ -423,17 +437,108 @@ def test_scaling(producer, container, database, mismatched_scaled_object, tmp_pa
         print(f"{name}: {grown} bytes, {grown / stored:.1f} per row")
 
 
+# Alerting
+
+
+def co2_series(count: int, high: int, low: int) -> dict[str, list[EventData]]:
+    """New devices, spread over all partitions, with high CO2 and then low CO2."""
+    prefix = f"kind-{uuid.uuid4().hex[:8]}"
+    start = datetime(2026, 12, 28, 8, 0, tzinfo=UTC)
+    by_partition: dict[str, list[EventData]] = defaultdict(list)
+    boots = [str(uuid.uuid4()) for _ in range(count)]
+    for number in range(high + low):
+        measured_at = start + timedelta(seconds=10 * number)
+        co2 = 1500 if number < high else 500
+        for index, boot_id in enumerate(boots):
+            device_id = f"{prefix}-{index:03d}"
+            payload = {
+                "schema_version": 1,
+                "device_id": device_id,
+                "boot_id": boot_id,
+                "sequence_number": number + 1,
+                "measured_at": measured_at.isoformat(),
+                "measurements": {"temperature": 21.0, "humidity": 45.0, "co2": co2},
+            }
+            message = Message(device_id, json.dumps(payload), measured_at)
+            by_partition[str(index % PARTITIONS)].append(to_event(message))
+    return dict(by_partition)
+
+
+def alerts(database: Connection, devices: list[str]) -> dict[str, list[tuple[str, str]]]:
+    rows = database.execute(
+        "SELECT device_id, alert_type, transition FROM alert_transitions "
+        "WHERE device_id = ANY(%s) ORDER BY id",
+        [devices],
+    )
+    result: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for device_id, alert_type, transition in rows:
+        result[device_id].append((alert_type, transition))
+    return dict(result)
+
+
+def device_ids(by_partition: dict[str, list[EventData]]) -> list[str]:
+    bodies = (json.loads(e.body_as_str()) for es in by_partition.values() for e in es)
+    return sorted({body["device_id"] for body in bodies})
+
+
+def test_alerting_scales_without_wrong_transitions(producer, database):
+    """Partitions move between pods in the middle of the devices' alerts."""
+    metadata = get("scaledobject", ALERTING)["spec"]["triggers"][0]["metadata"]
+    name = checkpoint_container(ALERTING_CONSUMER_GROUP)
+    assert (metadata["consumerGroup"], metadata["blobContainer"]) == (
+        ALERTING_CONSUMER_GROUP,
+        name,
+    )
+    wait_for("alerting has caught up", lambda: lag(ALERTING, "alerting") == 0, 180)
+
+    events = co2_series(10 * PARTITIONS, high=70, low=70)
+    devices = device_ids(events)
+    with paused_consumer(ALERTING):
+        send_evenly(producer, events)
+    [pod_container] = get("deployment", ALERTING)["spec"]["template"]["spec"]["containers"]
+    environ = {item["name"]: item.get("value") for item in pod_container["env"]}
+    host = environ["TELEMETRY_EMULATOR_HOST"]
+
+    expected = [("co2_high", "opened"), ("co2_high", "closed")]
+    most_pods, most_owners, started = 0, 0, time.monotonic()
+    with ContainerClient.from_connection_string(AZURITE_CONNECTION_STRING, name) as client:
+        while True:
+            most_pods = max(most_pods, len(pods(ALERTING)))
+            most_owners = max(most_owners, len(owners(client, host, "alerting")))
+            found = alerts(database, devices)
+            closed = sum(("co2_high", "closed") in rows for rows in found.values())
+            if closed == len(devices):
+                break
+            assert time.monotonic() < started + 300, f"{closed} alerts were closed"
+            time.sleep(2)
+    print(
+        f"{len(devices)} alerts opened and closed in {time.monotonic() - started:.0f} s, "
+        f"by at most {most_pods} pods with {most_owners} owners"
+    )
+    assert most_pods > 1
+    assert most_owners > 1
+    assert found == {device_id: expected for device_id in devices}
+
+
 def test_database_outage_does_not_restart_pods(producer, tmp_path):
     wait_for("there is one pod", lambda: len(pods()) == 1 and lag(NAME) == 0, 180)
+    wait_for(
+        "there is one alerting pod",
+        lambda: len(pods(ALERTING)) == 1 and lag(ALERTING, "alerting") == 0,
+        180,
+    )
     before = restarts()
     docker("stop")
     try:
         expected = send_new_messages(producer, tmp_path, 10 * SENSORS)
-        wait_for("KEDA reports the messages", lambda: lag(NAME) == len(expected), 60)
-        # The probe allows 100 seconds in these test values, and restarts the pod after
+        events = co2_series(PARTITIONS, high=70, low=0)
+        send_evenly(producer, events)
+        sent = len(expected) + sum(map(len, events.values()))
+        wait_for("KEDA reports the messages", lambda: lag(NAME) == sent, 60)
+        # The probe allows 120 seconds in these test values, and restarts the pod after
         # two failures, 30 seconds apart. Without heartbeats it would do so by now.
-        time.sleep(180)
-        assert lag(NAME) == len(expected)  # Still no checkpoint.
+        time.sleep(200)
+        assert lag(NAME) == lag(ALERTING, "alerting") == sent  # Still no checkpoint.
         during = restarts()
     finally:
         start_postgres()
@@ -446,6 +551,13 @@ def test_database_outage_does_not_restart_pods(producer, tmp_path):
             lambda: stored_keys(connection, expected) == expected,
             120,
         )
+        devices = device_ids(events)
+        opened = {device_id: [("co2_high", "opened")] for device_id in devices}
+        wait_for(
+            "every alert is opened", lambda: alerts(connection, devices) == opened, 120
+        )
     wait_for("everything is checkpointed", lambda: lag(NAME) == 0, 60)
+    wait_for("alerting is checkpointed", lambda: lag(ALERTING, "alerting") == 0, 60)
     assert set(restarts().values()) == {0}
-    print(f"{len(expected)} rows stored after the outage, no pod restarted")
+    print(f"{len(expected)} rows stored and {len(devices)} alerts opened after the outage")
+    print("no pod restarted")

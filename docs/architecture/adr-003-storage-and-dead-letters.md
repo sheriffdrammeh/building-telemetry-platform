@@ -85,9 +85,10 @@ Numbered SQL files and a small runner. Alembic would add SQLAlchemy, which nothi
 | `telemetry_migrator` | Own and change the schema |
 | `telemetry_consumer` | Select and insert measurements. Insert dead letters, but read only the columns that identify them |
 | `telemetry_replay` | Select dead letters. Select and insert measurements and replay attempts |
+| `telemetry_alerting` | Only the alert tables. See [ADR 004](adr-004-alerting.md) |
 
-- Nobody except the owner can update or delete. PostgreSQL lets every role create temporary tables by default, and that is revoked too.
-- `make up` generates the passwords into `.secrets/postgres/`. Programs get the path of a file, never a password in an environment variable. Only the consumer's password enters the kind cluster.
+- Nobody except the owner can delete. Only `telemetry_alerting` can update, and only its two state tables. PostgreSQL lets every role create temporary tables by default, and that is revoked too.
+- `make up` generates the passwords into `.secrets/postgres/`. Programs get the path of a file, never a password in an environment variable. Only the passwords of the two consumers enter the kind cluster, each in its own Secret.
 - libpq's own variable `PGHOSTADDR` would override the checked host, so emulator mode refuses to start when it is set.
 - **Azure pass:** Microsoft Entra authentication with Workload Identity replaces the passwords, with `sslmode=verify-full`.
 

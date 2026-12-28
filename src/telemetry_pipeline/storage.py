@@ -276,8 +276,13 @@ class Store:
         return self._connection
 
     def write(self, batch: Sequence[Received]) -> list[str]:
+        return self._attempt(store_batch, batch)
+
+    def _attempt[T](
+        self, action: Callable[..., T], *args: object, **options: object
+    ) -> T:
         try:
-            return store_batch(self.open(), batch)
+            return action(self.open(), *args, **options)
         except Exception:
             # After a failure its state is unknown, so the next attempt starts afresh.
             self.close()

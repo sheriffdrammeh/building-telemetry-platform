@@ -1,0 +1,9 @@
+# The alerting consumer, on top of values.yaml. It needs a managed identity of its own, so
+# that Microsoft Entra authentication gives it the role telemetry_alerting.
+#
+# Still to decide in the Azure pass: where a new consumer group starts. See ADR 004.
+consumer:
+  module: telemetry_pipeline.alerting
+  group: alerting
+auth:
+  clientId: ""

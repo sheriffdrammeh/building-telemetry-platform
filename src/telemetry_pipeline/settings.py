@@ -13,8 +13,15 @@ from telemetry_pipeline.identity import IdentityMode
 
 EVENT_HUB = "telemetry"
 CONSUMER_GROUP = "processing"
-# One container per consumer group, so that alerting can get its own later.
-CHECKPOINT_CONTAINER = f"checkpoints-{CONSUMER_GROUP}"
+ALERTING_CONSUMER_GROUP = "alerting"
+
+
+def checkpoint_container(consumer_group: str) -> str:
+    """One container per consumer group. The Helm chart builds the same name."""
+    return f"checkpoints-{consumer_group}"
+
+
+CHECKPOINT_CONTAINER = checkpoint_container(CONSUMER_GROUP)
 
 DEFAULT_EMULATOR_HOST = "localhost"
 DEFAULT_AZURITE_HOST = "127.0.0.1"
@@ -87,6 +94,7 @@ class ConsumerSettings:
     storage_connection: str = field(repr=False)
     namespace: str
     event_hub: str
+    consumer_group: str = CONSUMER_GROUP
 
 
 class DatabaseRole(StrEnum):
@@ -95,6 +103,7 @@ class DatabaseRole(StrEnum):
     MIGRATOR = "telemetry_migrator"
     CONSUMER = "telemetry_consumer"
     REPLAY = "telemetry_replay"
+    ALERTING = "telemetry_alerting"
 
 
 @dataclass(frozen=True)
@@ -126,7 +135,9 @@ def database_settings(
 
 
 def consumer_settings(
-    mode: IdentityMode, environ: Mapping[str, str]
+    mode: IdentityMode,
+    environ: Mapping[str, str],
+    consumer_group: str = CONSUMER_GROUP,
 ) -> ConsumerSettings:
     if mode is IdentityMode.EMULATOR:
         host = _local_host(environ, EMULATOR_HOST_VARIABLE, DEFAULT_EMULATOR_HOST)
@@ -136,6 +147,7 @@ def consumer_settings(
             storage_connection=_azurite_connection_string(azurite),
             namespace=host,
             event_hub=EVENT_HUB,
+            consumer_group=consumer_group,
         )
 
     missing = [
@@ -158,6 +170,7 @@ def consumer_settings(
         storage_connection=environ[STORAGE_VARIABLE],
         namespace=parsed.fully_qualified_namespace,
         event_hub=parsed.eventhub_name,
+        consumer_group=consumer_group,
     )
 
 

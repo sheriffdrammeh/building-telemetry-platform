@@ -40,6 +40,7 @@ spec:
       containers:
         - name: consumer
           image: "{{ .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}"
+          command: [python, -m, {{ .Values.consumer.module }}]
           args:
             - --mode={{ .Values.mode }}
             - --heartbeat-file=/run/heartbeat/beat

@@ -3,10 +3,10 @@ scaling:
   # The production default of 300 seconds would only make the test wait.
   scaleDownStabilizationSeconds: 15
 liveness:
-  # Above the 85 seconds of a failing database attempt, but low enough that a 3 minute
-  # outage would restart a pod whose retries did not count as a sign of life. Too low for
-  # production, where a checkpoint can take 173 seconds.
-  maxHeartbeatAgeSeconds: 100
+  # Above the 110 seconds of a failing database attempt and a question to the broker, but
+  # low enough that the outage in the test would restart a pod whose retries did not count
+  # as a sign of life. Too low for production, where a checkpoint can take 173 seconds.
+  maxHeartbeatAgeSeconds: 120
 # One consumer would otherwise clear the backlog before the autoscaler reacts.
 resources:
   requests:

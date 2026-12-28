@@ -23,9 +23,9 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import psycopg
 
@@ -41,7 +41,7 @@ from azure.eventhub.exceptions import EventHubError
 from azure.eventhub.extensions.checkpointstoreblob import BlobCheckpointStore
 
 from telemetry_core.validation import Rejection, validate
-from telemetry_pipeline.database import RETRYABLE_ERRORS, connect
+from telemetry_pipeline.database import RETRYABLE_ERRORS, Connection, connect
 from telemetry_pipeline.heartbeat import Heartbeat
 from telemetry_pipeline.identity import (
     IdentityError,
@@ -50,11 +50,11 @@ from telemetry_pipeline.identity import (
 )
 from telemetry_pipeline.migrate import MigrationError
 from telemetry_pipeline.settings import (
-    CHECKPOINT_CONTAINER,
     CONSUMER_GROUP,
     ConsumerSettings,
     DatabaseRole,
     SettingsError,
+    checkpoint_container,
     consumer_settings,
     database_settings,
 )
@@ -76,6 +76,10 @@ DEFAULT_CHECKPOINT_SECONDS = 10.0
 # seconds at each quiet one. With 16 partitions a round can take about 3 seconds,
 # so every visit must handle all buffered events instead of just one.
 _MAX_EVENTS_PER_VISIT = 300
+# The SDK's default. A visit reads up to this many events, and waits up to 0.2 seconds for
+# each. While one partition gets more than 5 events per second, the others can therefore
+# wait for up to 60 seconds. That is harmless for storage, but not for every consumer.
+DEFAULT_PREFETCH = 300
 # After this long, a visit without events calls on_events with an empty list. That
 # is what lets a checkpoint become due by time alone.
 _MAX_WAIT_SECONDS = 0.5
@@ -89,6 +93,16 @@ _log = logging.getLogger(__name__)
 
 class ConsumerError(Exception):
     """The consumer cannot start or had to stop."""
+
+
+class Watch(Protocol):
+    """Extra work for each visit to a partition, on the receiver's thread."""
+
+    def visit(
+        self, context: PartitionContext, events: list[EventData], arrived: float
+    ) -> None: ...
+
+    def forget(self, partition_id: str) -> None: ...
 
 
 @dataclass
@@ -128,6 +142,7 @@ class EventProcessor:
         clock: Callable[[], float] = time.monotonic,
         beat: Callable[[], None] = lambda: None,
         wait: Callable[[float], object] | None = None,
+        watch: Watch | None = None,
     ) -> None:
         self.counts: Counter[str] = Counter()
         self.stop = threading.Event()
@@ -147,6 +162,7 @@ class EventProcessor:
         # Ends early when the consumer has to stop.
         self._wait = wait or self.stop.wait
         self._owned: set[str] = set()
+        self._watch = watch
 
     def idle_seconds(self) -> float:
         with self._lock:
@@ -162,6 +178,7 @@ class EventProcessor:
         self._owned.add(context.partition_id)
         with self._lock:
             try:
+                arrived = self._clock()
                 self._beat()
                 if self.stop.is_set():
                     # These events are neither stored nor checkpointed, so the next
@@ -171,6 +188,8 @@ class EventProcessor:
                     events = events[: self._stop_after_events - self.counts.total()]
                 if events and not self._process(context, events):
                     return
+                if self._watch is not None:
+                    self._watch.visit(context, events, arrived)
                 self._checkpoint_if_due(context)
             except Exception as exc:
                 # The SDK would log this and carry on. After an error that a retry
@@ -196,6 +215,8 @@ class EventProcessor:
         """Write the pending checkpoint, if this consumer still owns the partition."""
         self._owned.discard(context.partition_id)
         with self._lock:
+            if self._watch is not None:
+                self._watch.forget(context.partition_id)
             if reason is not CloseReason.SHUTDOWN:
                 # A new owner may already be further ahead. Writing our checkpoint
                 # could move it backwards, so accept some duplicates instead.
@@ -346,16 +367,19 @@ def require_checkpoint_container(
     The consumer never creates the container. In Azure its managed identity may
     not, and otherwise the SDK would retry forever with only a log message.
     """
+    name = checkpoint_container(settings.consumer_group)
     try:
-        store.list_checkpoints(settings.namespace, settings.event_hub, CONSUMER_GROUP)
+        store.list_checkpoints(
+            settings.namespace, settings.event_hub, settings.consumer_group
+        )
     except ResourceNotFoundError as exc:
         raise ConsumerError(
-            f"checkpoint container {CHECKPOINT_CONTAINER!r} does not exist. "
+            f"checkpoint container {name!r} does not exist. "
             "Locally, `make up` creates it. In Azure, Terraform does."
         ) from exc
     except AzureError as exc:
         raise ConsumerError(
-            f"cannot read checkpoint container {CHECKPOINT_CONTAINER!r}: {exc}"
+            f"cannot read checkpoint container {name!r}: {exc}"
         ) from exc
 
 
@@ -375,7 +399,7 @@ def caught_up(
     positions = {
         checkpoint["partition_id"]: checkpoint["sequence_number"]
         for checkpoint in store.list_checkpoints(
-            settings.namespace, settings.event_hub, CONSUMER_GROUP
+            settings.namespace, settings.event_hub, settings.consumer_group
         )
     }
     for partition_id, position in processor.positions.copy().items():
@@ -401,6 +425,7 @@ def run(
     is_caught_up: Callable[[], bool],
     start_position: str = "earliest",
     stop_after_idle: float | None = None,
+    prefetch: int = DEFAULT_PREFETCH,
 ) -> None:
     """Receive until a stop condition, SIGINT or SIGTERM, then shut down cleanly."""
     interrupted = False
@@ -419,6 +444,7 @@ def run(
                 on_partition_close=processor.on_partition_close,
                 max_batch_size=_MAX_EVENTS_PER_VISIT,
                 max_wait_time=_MAX_WAIT_SECONDS,
+                prefetch=prefetch,
                 starting_position=START_POSITIONS[start_position],
             )
         except Exception as exc:
@@ -473,11 +499,38 @@ def _positive_seconds(text: str) -> float:
     return value
 
 
-def _build_parser() -> argparse.ArgumentParser:
+type _WatchFactory = Callable[
+    [ConsumerSettings, Any, Callable[[], None]], AbstractContextManager[Watch | None]
+]
+
+
+@dataclass(frozen=True)
+class Program:
+    """What differs between the consumers of the event hub."""
+
+    name: str
+    description: str
+    consumer_group: str
+    role: DatabaseRole
+    store: Callable[[Callable[[], Connection]], Store]
+    watch: _WatchFactory = lambda settings, store, beat: nullcontext()
+    prefetch: int = DEFAULT_PREFETCH
+
+
+STORAGE = Program(
+    name="consumer",
+    description="Validate events from Event Hubs and store them in PostgreSQL. "
+    "Runs until a stop condition, Ctrl+C or SIGTERM.",
+    consumer_group=CONSUMER_GROUP,
+    role=DatabaseRole.CONSUMER,
+    store=Store,
+)
+
+
+def _build_parser(program: Program) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="telemetry_pipeline.consumer",
-        description="Validate events from Event Hubs and store them in PostgreSQL. "
-        "Runs until a stop condition, Ctrl+C or SIGTERM.",
+        prog=f"telemetry_pipeline.{program.name}",
+        description=program.description,
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -531,30 +584,34 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    args = _build_parser().parse_args(argv)
+def main(argv: Sequence[str] | None = None, program: Program = STORAGE) -> None:
+    args = _build_parser(program).parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     # Its errors reach on_error, which logs them once and without internals.
     logging.getLogger("azure.eventhub").setLevel(logging.ERROR)
 
     try:
-        database = database_settings(args.mode, DatabaseRole.CONSUMER, os.environ)
-        settings = consumer_settings(args.mode, os.environ)
+        database = database_settings(args.mode, program.role, os.environ)
+        settings = consumer_settings(args.mode, os.environ, program.consumer_group)
         beat: Callable[[], None] = lambda: None
         if args.heartbeat_file:
             beat = Heartbeat(args.heartbeat_file).beat
         with _CheckpointStore.from_connection_string(
-            settings.storage_connection, CHECKPOINT_CONTAINER
+            settings.storage_connection, checkpoint_container(settings.consumer_group)
         ) as store:
             require_checkpoint_container(store, settings)
             client = EventHubConsumerClient.from_connection_string(
                 settings.event_hub_connection,
-                consumer_group=CONSUMER_GROUP,
+                consumer_group=settings.consumer_group,
                 eventhub_name=settings.event_hub,
                 checkpoint_store=store,
                 load_balancing_interval=LOAD_BALANCING_SECONDS,
             )
-            with client, closing(Store(lambda: connect(database))) as storage:
+            with (
+                client,
+                closing(program.store(lambda: connect(database))) as storage,
+                program.watch(settings, storage, beat) as watch,
+            ):
                 client.get_partition_ids()  # Fail now if Event Hubs is unreachable.
                 try:
                     storage.open()  # Fail now if the schema is too old.
@@ -568,6 +625,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     checkpoint_seconds=args.checkpoint_seconds,
                     stop_after_events=args.stop_after_events,
                     beat=beat,
+                    watch=watch,
                 )
                 store.on_load_balancing = processor.on_load_balancing
                 try:
@@ -579,6 +637,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         ),
                         start_position=args.start_position,
                         stop_after_idle=args.stop_after_idle,
+                        prefetch=program.prefetch,
                     )
                 finally:
                     counts = dict(sorted(processor.counts.items()))
@@ -591,7 +650,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         psycopg.Error,
         OSError,
     ) as exc:
-        sys.exit(f"consumer: {exc}")
+        sys.exit(f"{program.name}: {exc}")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ import json
 import random
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 from telemetry_sim.faults import ConfigError, Fault, FaultConfig, inject, plan_faults
+from telemetry_sim.scenarios import Episode, Scenario, ScenarioConfig, plan_scenarios
 from telemetry_sim.sensor import Sensor
 
 MAX_SENSORS = 1000
@@ -26,6 +28,8 @@ class RunResult:
     lines: list[Envelope]
     # Test metadata, never written to the output: when each sensor went silent.
     silence_events: dict[str, datetime]
+    # The answer key of the scenarios. Never written to the output either.
+    episodes: list[Episode]
 
 
 def run(
@@ -36,6 +40,7 @@ def run(
     interval: int = DEFAULT_INTERVAL,
     start: datetime = DEFAULT_START,
     faults: FaultConfig | None = None,
+    scenarios: ScenarioConfig | None = None,
 ) -> RunResult:
     """Simulate all sensors. Durations and intervals are in whole seconds.
 
@@ -50,6 +55,9 @@ def run(
     ticks = -(-duration // interval)  # Rounded up: every tick before the end.
     step = timedelta(seconds=interval)
     plan = plan_faults(faults, sensors, ticks, fault_rng)
+    scenario_plan = plan_scenarios(
+        scenarios or {}, sensors, ticks, interval, seed, plan.silent_from
+    )
     device_ids = [f"sensor-{number:04d}" for number in range(1, sensors + 1)]
     fleet = [Sensor(device_id, interval, seed) for device_id in device_ids]
 
@@ -73,8 +81,17 @@ def run(
                 fault = Fault.REBOOT
 
             message = sensor.next_message(now)
+            if tick in scenario_plan.co2.get(index, ()):
+                message["measurements"]["co2"] = scenario_plan.co2[index][tick]
             sent_at = inject(fault, message, now, step, device_ids, fault_rng)
             payload = json.dumps(message, separators=(",", ":"))
+
+            if tick in scenario_plan.offline.get(index, ()):
+                # Measured and numbered, but never sent. The other messages, and the
+                # random choices for them, are therefore the same as without the episode.
+                if fault is Fault.DUPLICATE:
+                    fault_rng.randint(1, 60)
+                continue
 
             if fault is Fault.DUPLICATE:
                 emit(sensor.device_id, Fault.NONE, payload, sent_at)
@@ -82,13 +99,35 @@ def run(
             emit(sensor.device_id, fault, payload, sent_at)
 
     emitted.sort()
+    episodes = [
+        Episode(
+            device_ids[index],
+            Scenario.OFFLINE,
+            # Late messages can arrive during the silence, and shorten it.
+            *_longest_silence([line[0] for line in emitted if line[1] == device_ids[index]]),
+        )
+        for index in sorted(scenario_plan.offline)
+    ] + [
+        Episode(
+            device_ids[index],
+            Scenario.HIGH_CO2,
+            start + high[0] * step,
+            start + high[-1] * step,
+        )
+        for index, high in sorted(scenario_plan.high.items())
+    ]
     return RunResult(
         lines=[envelope for *_, envelope in emitted],
         silence_events={
             device_ids[index]: start + tick * step
             for index, tick in sorted(plan.silent_from.items())
         },
+        episodes=episodes,
     )
+
+
+def _longest_silence(times: list[datetime]) -> tuple[datetime, datetime]:
+    return max(pairwise(times), key=lambda pair: pair[1] - pair[0])
 
 
 def _check_arguments(

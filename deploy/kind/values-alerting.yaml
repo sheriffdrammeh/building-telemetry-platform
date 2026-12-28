@@ -1,0 +1,6 @@
+# The alerting consumer, on top of values.yaml.
+consumer:
+  module: telemetry_pipeline.alerting
+  group: alerting
+emulator:
+  postgresSecretName: telemetry-postgres-alerting # Created by `make deploy`.

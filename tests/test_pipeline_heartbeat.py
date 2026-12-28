@@ -184,6 +184,36 @@ def test_a_hung_database_call_does_not_beat(beats):
 # The link to the SDK
 
 
+def test_a_hung_offline_evaluation_does_not_beat(beats):
+    entered, release = threading.Event(), threading.Event()
+
+    class HungWatch:
+        def visit(self, context, events, arrived):
+            entered.set()
+            release.wait(10)
+
+        def forget(self, partition_id):
+            pass
+
+    subject = EventProcessor(
+        IdentityMode.EMULATOR, lambda batch: [], beat=beats, watch=HungWatch()
+    )
+    receiver = threading.Thread(
+        target=subject.on_events, args=(Partition("0"), []), daemon=True
+    )
+    receiver.start()
+    assert entered.wait(5)
+    before = beats.count
+    # Load balancing goes on, on another thread, and must not hide it.
+    for _ in range(3):
+        subject.on_load_balancing()
+    assert beats.count == before
+    release.set()
+    receiver.join(5)
+    subject.on_events(Partition("0"), [])
+    assert beats.count > before
+
+
 def test_the_store_reports_only_completed_ownership_listings(monkeypatch):
     answers: list[Any] = [[], ServiceRequestError("storage is down")]
 

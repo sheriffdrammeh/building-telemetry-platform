@@ -7,6 +7,7 @@
 # - The consumer itself only supports connection strings for Event Hubs and Storage.
 # - A Job that runs the migrations before each Helm upgrade, with its own identity.
 # - The retention job from ADR 003, with its own role.
+# - The start position of a new consumer group. See ADR 004.
 # - Every Azure name must be lowercase, or KEDA and the consumer use different
 #   checkpoint paths.
 mode: cloud
