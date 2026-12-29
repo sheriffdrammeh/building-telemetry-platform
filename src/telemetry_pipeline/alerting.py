@@ -46,9 +46,6 @@ PROGRAM = consumer.Program(
     role=DatabaseRole.ALERTING,
     store=AlertStore,
     watch=_watch,
-    # Limits how long one busy partition can hold up the others: 50 x 0.2 = 10 seconds,
-    # instead of 60. A lower value would read too little from a partition with a backlog.
-    prefetch=50,
 )
 
 

@@ -286,12 +286,17 @@ def pods(name: str = NAME) -> list[str]:
 
 
 def restarts() -> dict[str, int]:
-    """Container restarts per pod of both consumers, by the pod's unique id."""
+    """Container restarts per pod of both consumers, by the pod's unique id.
+
+    Without pods that are being deleted: after scaling down they disappear by themselves.
+    A pod that replaces another one has a new id.
+    """
     selector = f"app.kubernetes.io/instance in ({NAME},{ALERTING})"
     listed = json.loads(kubectl("get", "pods", "-l", selector, "--output", "json"))
     return {
         pod["metadata"]["uid"]: status["restartCount"]
         for pod in listed["items"]
+        if "deletionTimestamp" not in pod["metadata"]
         for status in pod["status"].get("containerStatuses", [])
     }
 

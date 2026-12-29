@@ -64,7 +64,7 @@ The transaction commits before the checkpoint, so a checkpoint never covers unco
 | Idle in transaction | 15 s | If a node disappears, its locks must not block others for hours |
 | Pause between attempts | 1 to 30 s, doubling | Shortened at random, so that 16 consumers do not return at the same moment |
 
-**Heartbeat.** The consumer's own loop updates it after each completed attempt, also a failed one, because restarting a pod does not repair a database. The longest silence is 5 s to connect, five statements of 10 s and a pause of 30 s: 85 s, well below the liveness limit of 240 s. A call that hangs, for example because the server is frozen but its connections stay open, stops the heartbeat. The pod is then restarted, and its new connection fails after 5 seconds instead.
+**Heartbeat.** The consumer's own loop updates it after each completed attempt, also a failed one, because restarting a pod does not repair a database. The longest silence is 5 s to connect, five statements of 10 s and a pause of 30 s: 85 s. With up to 15 s for reading from a busy partition ([ADR 002](adr-002-consumer-scaling-and-liveness.md)) that is 100 s, well below the liveness limit of 240 s. A call that hangs, for example because the server is frozen but its connections stay open, stops the heartbeat. The pod is then restarted, and its new connection fails after 5 seconds instead.
 
 **Permanent errors,** such as a missing permission, stop the consumer. A wrong password cannot be told apart from an unreachable server, so it is retried and logged.
 

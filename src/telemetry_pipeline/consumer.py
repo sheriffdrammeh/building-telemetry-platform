@@ -72,14 +72,15 @@ START_POSITIONS = {"earliest": "-1", "latest": "@latest"}
 DEFAULT_CHECKPOINT_EVERY = 100
 DEFAULT_CHECKPOINT_SECONDS = 10.0
 
-# The SDK visits all partitions in turn from one thread, and waits up to 0.2
-# seconds at each quiet one. With 16 partitions a round can take about 3 seconds,
-# so every visit must handle all buffered events instead of just one.
+# The SDK visits all partitions in turn from one thread. A visit reads up to PREFETCH
+# events, and ends early when none arrives for SOCKET_TIMEOUT_SECONDS. So one busy
+# partition can hold up the others, and the heartbeat, for 300 x 0.05 = 15 seconds. With
+# the SDK's default of 0.2 that is 60 seconds. A lower PREFETCH would limit it too, but
+# also how much of a backlog is read per round. See ADR 002.
+PREFETCH = 300
+SOCKET_TIMEOUT_SECONDS = 0.05
+# Every visit must handle all buffered events instead of just one.
 _MAX_EVENTS_PER_VISIT = 300
-# The SDK's default. A visit reads up to this many events, and waits up to 0.2 seconds for
-# each. While one partition gets more than 5 events per second, the others can therefore
-# wait for up to 60 seconds. That is harmless for storage, but not for every consumer.
-DEFAULT_PREFETCH = 300
 # After this long, a visit without events calls on_events with an empty list. That
 # is what lets a checkpoint become due by time alone.
 _MAX_WAIT_SECONDS = 0.5
@@ -425,7 +426,6 @@ def run(
     is_caught_up: Callable[[], bool],
     start_position: str = "earliest",
     stop_after_idle: float | None = None,
-    prefetch: int = DEFAULT_PREFETCH,
 ) -> None:
     """Receive until a stop condition, SIGINT or SIGTERM, then shut down cleanly."""
     interrupted = False
@@ -444,7 +444,7 @@ def run(
                 on_partition_close=processor.on_partition_close,
                 max_batch_size=_MAX_EVENTS_PER_VISIT,
                 max_wait_time=_MAX_WAIT_SECONDS,
-                prefetch=prefetch,
+                prefetch=PREFETCH,
                 starting_position=START_POSITIONS[start_position],
             )
         except Exception as exc:
@@ -514,7 +514,6 @@ class Program:
     role: DatabaseRole
     store: Callable[[Callable[[], Connection]], Store]
     watch: _WatchFactory = lambda settings, store, beat: nullcontext()
-    prefetch: int = DEFAULT_PREFETCH
 
 
 STORAGE = Program(
@@ -606,6 +605,7 @@ def main(argv: Sequence[str] | None = None, program: Program = STORAGE) -> None:
                 eventhub_name=settings.event_hub,
                 checkpoint_store=store,
                 load_balancing_interval=LOAD_BALANCING_SECONDS,
+                socket_timeout=SOCKET_TIMEOUT_SECONDS,
             )
             with (
                 client,
@@ -637,7 +637,6 @@ def main(argv: Sequence[str] | None = None, program: Program = STORAGE) -> None:
                         ),
                         start_position=args.start_position,
                         stop_after_idle=args.stop_after_idle,
-                        prefetch=program.prefetch,
                     )
                 finally:
                     counts = dict(sorted(processor.counts.items()))

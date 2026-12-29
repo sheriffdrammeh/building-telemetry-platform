@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import threading
 from collections.abc import Sequence
@@ -13,7 +14,7 @@ from azure.eventhub import CloseReason, EventData
 
 from telemetry_core.models import ValidMessage
 from telemetry_core.validation import message_key
-from telemetry_pipeline import consumer
+from telemetry_pipeline import alerting, consumer
 from telemetry_pipeline.consumer import (
     ConsumerError,
     EventProcessor,
@@ -528,6 +529,59 @@ def test_missing_or_unreachable_container_is_a_clear_startup_error(error, messag
     settings = consumer_settings(IdentityMode.EMULATOR, {})
     with pytest.raises(ConsumerError, match=message):
         require_checkpoint_container(BrokenStore(error), settings)
+
+
+@pytest.mark.parametrize("program", [consumer.STORAGE, alerting.PROGRAM])
+def test_both_programs_limit_the_wait_for_a_busy_partition(monkeypatch, program):
+    """The production values, as the SDK gets them. ADR 002 has the reasons."""
+    used: dict[str, Any] = {}
+
+    class Resource:
+        """Stands in for everything that main() opens and closes."""
+
+        evaluate_offline = None
+
+        def __enter__(self) -> "Resource":
+            return self
+
+        def __exit__(self, *error: object) -> None:
+            pass
+
+        def open(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def write(self, batch: Sequence[Received]) -> list[str]:
+            return []
+
+    class Client(Resource):
+        def get_partition_ids(self) -> list[str]:
+            return ["0"]
+
+        def receive_batch(self, **options: Any) -> None:
+            used.update(options)
+
+    def connect(*args: object, **options: Any) -> Client:
+        used.update(options)
+        return Client()
+
+    monkeypatch.setattr(consumer, "database_settings", lambda *args: None)
+    monkeypatch.setattr(consumer, "require_checkpoint_container", lambda *args: None)
+    monkeypatch.setattr(
+        consumer._CheckpointStore, "from_connection_string", lambda *args: Resource()
+    )
+    monkeypatch.setattr(
+        consumer.EventHubConsumerClient, "from_connection_string", connect
+    )
+    program = dataclasses.replace(program, store=lambda connect: Resource())
+    consumer.main(["--mode", "emulator"], program)
+
+    assert used["socket_timeout"] == 0.05
+    assert used["prefetch"] == 300
+    # Together with the longest checkpoint, 173 seconds, far below the limit of 240.
+    assert used["socket_timeout"] * used["prefetch"] == 15
 
 
 def test_mode_has_no_default(capsys):

@@ -60,9 +60,10 @@ scaling:
   scaleDownStabilizationSeconds: null
 
 liveness:
-  # Must stay above 173 seconds, the longest a checkpoint can take during a storage
-  # outage before the SDK gives up. A database outage needs less: about 85 seconds, or
-  # 110 for alerting. See ADR 002, 003 and 004 before lowering it.
+  # Must stay above 188 seconds, or 193 for alerting: a checkpoint can take 173 during a
+  # storage outage before the SDK gives up, and one busy partition can then hold up the
+  # others for 15. A database outage needs less: about 100 seconds, or 125 for alerting.
+  # See ADR 002, 003 and 004 before lowering it.
   maxHeartbeatAgeSeconds: 240
 
 # Must exceed the consumer's own 60 second shutdown timeout, or Kubernetes kills it

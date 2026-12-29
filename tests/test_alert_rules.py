@@ -6,7 +6,7 @@ import pytest
 from alert_events import Partition, apply, at, names
 
 from telemetry_core.validation import validate
-from telemetry_pipeline import alert_rules, alerting, offline
+from telemetry_pipeline import alert_rules, offline
 from telemetry_pipeline.alert_rules import (
     CO2_HIGH,
     DECOMMISSIONED,
@@ -38,7 +38,6 @@ def test_production_values():
     assert alert_rules.MAX_INTERRUPTION == timedelta(minutes=3)
     assert offline.QUESTION_SECONDS == 30
     assert offline.QUESTION_TIMEOUT_SECONDS == 5
-    assert alerting.PROGRAM.prefetch == 50
     # A late message, one interval and an interruption never add up to an alert.
     longest = alert_rules.MAX_LATENESS + timedelta(seconds=10) + alert_rules.MAX_INTERRUPTION
     assert longest < alert_rules.OFFLINE_AFTER

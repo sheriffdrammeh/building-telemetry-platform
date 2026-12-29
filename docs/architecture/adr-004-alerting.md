@@ -23,7 +23,7 @@ What this does not promise:
 
 - A late message never opens, closes or corrects a CO2 alert. It can hide a dip in the level, but only one shorter than 2 minutes.
 - If a device sends live data first and its backlog afterwards, a high period that is only in the backlog raises no alert. A backlog that is sent in order is evaluated normally.
-- After a crash, a partition is free only after 60 to 72 seconds. Its alerts are then late, but not lost.
+- After a crash, a partition is free only after 60 to 72 seconds, and after any interruption the consumer first has to catch up. Alerts are then late, but not lost.
 
 ## Reboots
 
@@ -135,16 +135,25 @@ The longest silence of the heartbeat, compared with the limit of 240 seconds:
 | Failing database attempt: 5 to connect, 7 statements of 10, a pause of 30 | 105 |
 | Question to the broker | 5 |
 | **Sum,** although the heartbeat is updated between them | **110** |
-| Reading from one busy partition, up to 50 events of 0.2 | 10 |
+| Reading from one busy partition, up to 300 events of 0.05 | 15 |
 | Checkpoint during a storage outage, from ADR 002, after its own heartbeat | 173 |
 
-Even the question, the reading and the checkpoint together, 188 seconds, stay below the limit.
+Even the question, the reading and the checkpoint together, 193 seconds, stay below the limit.
 
-## One busy partition holds up the others
+## Catching up
 
-On each visit to a partition, the SDK reads up to `prefetch` events, and waits up to 0.2 seconds for each. With the default of 300, a partition that gets more than 5 events per second can hold up all others for 60 seconds. 32 seconds were measured. Alerting uses **50**, which limits it to 10 seconds, and the longest wait measured was 4.
+How long one busy partition can hold up the others, and how fast a backlog is read, depends on two settings of the SDK. [ADR 002](adr-002-consumer-scaling-and-liveness.md) explains them. Alerting first used a `prefetch` of 50, which made it slow after an interruption. It now has the same settings as storage: `socket_timeout` 0.05 and `prefetch` 300.
 
-The storage consumer still has the default. It only stores messages later, but the 60 seconds must be added to its longest silence: 173 + 60 = 233, just below 240.
+Measured with one consumer that starts with a backlog, in three runs each. When it starts, a new device in each partition begins to send high values. The table has the longest time until such an alert was recorded:
+
+| Backlog | | 0.2 and 50 | 0.05 and 300 |
+|---|---|---|---|
+| 2,000 events in one partition | Caught up after | 158 to 172 s | **25 to 27 s** |
+| | Longest delay of a new alert | 159 to 174 s | **26 to 28 s** |
+| 20,000 events in all partitions | Caught up after | 29 to 42 s | **25 to 26 s** |
+| | Longest delay of a new alert | 30 to 43 s | **25 to 27 s** |
+
+No alert was lost with either setting. A larger backlog takes longer, so the target of 60 seconds does not hold while the consumer catches up.
 
 ## Kubernetes
 
