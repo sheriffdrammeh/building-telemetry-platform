@@ -1,0 +1,9 @@
+# The API in the local kind cluster. `make deploy` adds the image and the database host.
+mode: emulator
+emulator:
+  postgresSecretName: telemetry-postgres-api # Created by `make deploy`.
+tokens:
+  # scripts/local_issuer.py signs with these names. Only this cluster trusts its key.
+  issuer: http://test-issuer
+  audience: telemetry-api
+  jwksUrl: http://test-issuer:8080/jwks.json

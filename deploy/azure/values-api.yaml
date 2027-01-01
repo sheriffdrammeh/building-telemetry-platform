@@ -1,0 +1,17 @@
+# PLACEHOLDERS for the Azure pass. Rendering fails until every empty value is set.
+#
+# Still to do in the Azure pass:
+# - The API exits in cloud mode: it cannot connect to Azure Database for PostgreSQL yet.
+#   That needs Entra authentication through Workload Identity and sslmode=verify-full.
+# - The database role telemetry_api with CONNECTION LIMIT 12. See ADR 005.
+# - An ingress with TLS, HSTS and rate limiting.
+# - An app registration with the scope Telemetry.Read and the app role Telemetry.Read.All,
+#   and version 2 access tokens.
+# - A measurement of the cold caches on the real disk, which may allow larger pages of the
+#   history and of the alerts. See ADR 005.
+# - An alert at 80 % disk usage. See ADR 003.
+mode: cloud
+tokens:
+  issuer: "" # https://login.microsoftonline.com/<tenant id>/v2.0
+  audience: "" # The client id of the app registration.
+  jwksUrl: "" # https://login.microsoftonline.com/<tenant id>/discovery/v2.0/keys

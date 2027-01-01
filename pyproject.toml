@@ -7,8 +7,13 @@ requires-python = ">=3.13"
 dependencies = [
     "azure-eventhub>=5.15.1",
     "azure-eventhub-checkpointstoreblob>=1.2.0",
+    "fastapi==0.168.4",
+    "psycopg-pool==3.3.4",
     "psycopg[binary]==3.3.11",
     "pydantic>=2.14.4",
+    "pyjwt[crypto]==2.15.1",
+    "starlette==1.11.2",
+    "uvicorn==0.58.0",
 ]
 
 [build-system]

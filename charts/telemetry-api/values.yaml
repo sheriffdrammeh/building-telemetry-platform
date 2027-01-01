@@ -1,0 +1,36 @@
+# Production defaults. deploy/kind and deploy/azure hold what differs per cluster.
+image:
+  # The same image as the consumers, with another command.
+  repository: ghcr.io/sheriffdrammeh/building-telemetry-platform/consumer
+  tag: "" # Required: the commit SHA.
+
+# cloud requires https for the keys. emulator accepts only local hosts.
+#
+# The API does not support cloud yet: the Azure pass adds the connection to Azure Database
+# for PostgreSQL.
+mode: cloud
+emulator:
+  postgresHost: ""
+  # An existing Secret whose key "password" belongs to the role telemetry_api. It is
+  # mounted as a file, never passed as an environment variable.
+  postgresSecretName: ""
+
+# Whose tokens are accepted. All three are required, and none is a secret.
+tokens:
+  issuer: ""
+  audience: ""
+  jwksUrl: ""
+
+# Two, so that one can be replaced or fail. There is no autoscaler: the database is the
+# likely limit, and each pod takes up to 3 of its connections: 2 for requests and 1 to
+# refresh the cached lists. Before changing this, change the connection limit of the role
+# telemetry_api too. See ADR 005.
+replicas: 2
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    # Protects the node. No CPU limit: throttling would only make requests slower.
+    memory: 256Mi

@@ -10,6 +10,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src/telemetry_core src/telemetry_core
 COPY src/telemetry_pipeline src/telemetry_pipeline
+COPY src/telemetry_api src/telemetry_api
 RUN python -m compileall -q src
 
 FROM python:3.13.18-slim-trixie
@@ -20,5 +21,5 @@ ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1
 # A number, because Kubernetes cannot check runAsNonRoot against a user name.
 USER 10001:10001
-# The storage consumer. The chart replaces it for the alerting consumer.
+# The storage consumer. The charts replace it for the alerting consumer and the API.
 ENTRYPOINT ["python", "-m", "telemetry_pipeline.consumer"]

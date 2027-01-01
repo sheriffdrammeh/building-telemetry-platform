@@ -6,7 +6,7 @@ The consumer runs in Kubernetes and reads an event hub with 16 partitions. KEDA 
 
 ## Scaling
 
-- **1 to 16 pods.** A partition has one reader per consumer group, so a 17th pod would get no partition. Rolling updates add no extra pods for the same reason.
+- **1 to 16 pods.** A partition has one reader per consumer group, so a 17th pod would get no partition. Rolling updates add no extra pods for the same reason. In Azure the limit is 8 as long as the database is a B1ms, which has too few connections for more ([ADR 005](adr-005-api.md)).
 - **The threshold is 2,000 unprocessed events per pod.** KEDA measures from the last checkpoint. The consumer checkpoints every 100 events, so 16 partitions can show up to 1,600 events that are already processed. A lower threshold could scale up on that alone.
 - **KEDA and the consumer must build the same checkpoint path.** If the namespace host differs, KEDA finds no checkpoint, counts every event as unprocessed and scales up. The ScaledObject still reports `Ready=True`; the only sign is a misleading error in the operator log. `make test-scaling` therefore checks the path first, and creates a deliberate mismatch to show the difference.
 - **KEDA 2.21.0 in kind, 2.21.2 in Azure.** KEDA 2.21.1 and later request storage API version 2026-12-06, but Azurite 3.38.0 supports versions only up to 2026-10-06. 2.21.0 works, and its Event Hubs scaler files are identical to those in 2.21.2. It lacks three security fixes, so the versions are pinned in separate files: `deploy/kind/keda.mk` and `deploy/azure/keda.mk`. Remove the local pin once Azurite supports the newer API version.

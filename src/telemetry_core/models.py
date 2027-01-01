@@ -51,6 +51,10 @@ UtcTimestamp = Annotated[
 MAX_SEQUENCE_NUMBER = 2**63 - 1
 
 
+# Also the only form in which the API accepts a device id.
+DeviceId = Annotated[str, Field(pattern=r"^[a-z0-9-]{3,64}$")]
+
+
 class _StrictModel(BaseModel):
     model_config = ConfigDict(
         strict=True, extra="forbid", frozen=True, allow_inf_nan=False
@@ -66,7 +70,7 @@ class Measurements(_StrictModel):
 class ValidMessage(_StrictModel):
     # Not Literal[1]: pydantic would accept true and 1.0, which equal 1 in Python.
     schema_version: Annotated[int, Field(ge=1, le=1)]
-    device_id: Annotated[str, Field(pattern=r"^[a-z0-9-]{3,64}$")]
+    device_id: DeviceId
     # JSON has no UUID type, so this field must be parsed from a string.
     boot_id: Annotated[UUID, Field(strict=False)]
     sequence_number: Annotated[int, Field(ge=1, le=MAX_SEQUENCE_NUMBER)]

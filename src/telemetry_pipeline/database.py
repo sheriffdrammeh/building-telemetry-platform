@@ -52,12 +52,12 @@ def read_password(settings: DatabaseSettings) -> str:
     return password
 
 
-def connect(
+def connection_options(
     settings: DatabaseSettings,
     *,
     statement_timeout_seconds: int = STATEMENT_TIMEOUT_SECONDS,
-) -> Connection:
-    """Open a connection in autocommit mode; callers open transactions explicitly.
+) -> dict[str, Any]:
+    """The arguments for psycopg.connect(), also used by the connection pool of the API.
 
     The password file is read every time, so that a rotated password is picked up.
     """
@@ -68,7 +68,7 @@ def connect(
         "timezone": "UTC",
         "search_path": SCHEMA,
     }
-    return psycopg.connect(
+    return dict(
         host=settings.host,
         port=POSTGRES_PORT,
         dbname=POSTGRES_DATABASE,
@@ -88,4 +88,17 @@ def connect(
         tcp_user_timeout=DEAD_NETWORK_SECONDS * 1000,
         options=" ".join(f"-c {name}={value}" for name, value in options.items()),
         autocommit=True,
+    )
+
+
+def connect(
+    settings: DatabaseSettings,
+    *,
+    statement_timeout_seconds: int = STATEMENT_TIMEOUT_SECONDS,
+) -> Connection:
+    """Open a connection in autocommit mode; callers open transactions explicitly."""
+    return psycopg.connect(
+        **connection_options(
+            settings, statement_timeout_seconds=statement_timeout_seconds
+        )
     )

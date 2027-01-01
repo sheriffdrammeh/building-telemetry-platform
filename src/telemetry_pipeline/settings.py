@@ -104,6 +104,7 @@ class DatabaseRole(StrEnum):
     CONSUMER = "telemetry_consumer"
     REPLAY = "telemetry_replay"
     ALERTING = "telemetry_alerting"
+    API = "telemetry_api"
 
 
 @dataclass(frozen=True)
@@ -175,7 +176,11 @@ def consumer_settings(
 
 
 def _local_host(environ: Mapping[str, str], variable: str, default: str) -> str:
-    host = environ.get(variable, default)
+    return check_local_host(environ.get(variable, default), variable)
+
+
+def check_local_host(host: str, variable: str) -> str:
+    """Return the host, or raise if it could name an Azure service."""
     if not _HOST_LABEL.fullmatch(host):
         try:
             # Not ip_address(): it accepts any text as an IPv6 zone, such as

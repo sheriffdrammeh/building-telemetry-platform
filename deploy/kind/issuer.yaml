@@ -1,0 +1,64 @@
+# Serves the public key of the local token issuer. Local kind cluster only: in Azure,
+# Microsoft Entra ID issues the tokens. The private key never enters the cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-issuer
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: test-issuer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: test-issuer
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: issuer
+          image: telemetry-consumer:dev # Loaded by `make deploy`. Only its Python is used.
+          imagePullPolicy: Never
+          command: [python, -m, http.server, "8080", --directory, /srv/keys]
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /jwks.json
+              port: 8080
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: keys
+              mountPath: /srv/keys
+              readOnly: true
+      volumes:
+        - name: keys
+          configMap:
+            name: test-issuer # Created by `make deploy`.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-issuer
+spec:
+  selector:
+    app.kubernetes.io/name: test-issuer
+  ports:
+    - port: 8080

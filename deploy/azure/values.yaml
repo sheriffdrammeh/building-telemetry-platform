@@ -17,3 +17,8 @@ auth:
   eventHubNamespace: ""
   eventHubName: ""
   storageAccountName: ""
+scaling:
+  # Belongs to the database size B1ms, which has only 35 connections for users: 8 + 8 for
+  # the two consumers, 12 for the API and 2 for tools. Raise it to 16, one pod per
+  # partition, with a larger size: B2s already has 414. See ADR 005.
+  maxReplicas: 8

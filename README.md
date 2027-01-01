@@ -2,7 +2,7 @@
 
 A telemetry platform for building sensors, designed for 500–1,000 devices that report temperature, humidity and CO2.
 
-Status: pass 6 – alerts for high CO2 and silent sensors
+Status: pass 7 – a read-only HTTP API
 
 ## Running the tests
 
@@ -80,9 +80,36 @@ Each transition is recorded once, however often the events are delivered. Late m
 
 The second command is for a sensor that was removed. It closes the open alerts of the sensor and stops monitoring it.
 
+## API
+
+A read-only HTTP API, with JSON answers and times in UTC. Every request needs a bearer token, except the health checks.
+
+| Path | Returns |
+|---|---|
+| `/api/v1/devices` | The latest values of every device |
+| `/api/v1/devices/{id}/measurements?from=&to=` | The history of one device, at most 31 days per request |
+| `/api/v1/alerts/open` | The open alerts |
+| `/api/v1/devices/{id}/alerts?from=&to=` | The alerts of one device that were open at some time in the range, at most 92 days per request |
+| `/api/v1/openapi.json` | The description of all of this |
+
+The devices and the open alerts are refreshed every 10 seconds, and `as_of` says when. If they are older than 5 minutes, the answer is 503.
+
+`limit` sets the size of a page: at most 1,000 for the devices and the open alerts, 100 for the history and 50 for the alerts of one device. If `next_cursor` is not null, repeat the request with `cursor` set to it. Errors are problem details ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)).
+
+After `make deploy`, see [Local Kubernetes](#local-kubernetes):
+
+```sh
+kubectl --context kind-telemetry --namespace telemetry port-forward service/telemetry-api 8080:80
+curl --header "Authorization: Bearer $(make api-token)" "http://127.0.0.1:8080/api/v1/devices?limit=5"
+```
+
+`make deploy` creates a new key for the local token issuer each time, in `.secrets/issuer/`. Earlier tokens stop working, and new ones can be refused for up to a minute.
+
+`make benchmark` measures the API on 14 million rows, with warm caches and on a simulated slow disk. It needs `make up` with an empty database, about 5 GB of disk and 6 minutes. Run `make down` afterwards. See [ADR 005](docs/architecture/adr-005-api.md) for the results.
+
 ## Local Kubernetes
 
-Runs both consumers in a [kind](https://kind.sigs.k8s.io/) cluster, each scaled from 1 to 16 pods by [KEDA](https://keda.sh/). Requires Docker, kind, kubectl and [Helm](https://helm.sh/).
+Runs the API and both consumers in a [kind](https://kind.sigs.k8s.io/) cluster. [KEDA](https://keda.sh/) scales each consumer from 1 to 16 pods. Requires Docker, kind, kubectl and [Helm](https://helm.sh/).
 
 ```sh
 make up
@@ -93,7 +120,7 @@ make cluster-down
 make down
 ```
 
-- **Scaling test:** `make test-scaling` first proves that KEDA reads the checkpoints the consumer writes. It then builds a backlog, and checks that the partitions spread over several pods, that exactly the messages that were sent are stored, and that the consumer scales back to 1. A second test moves the partitions of the alerting consumer between pods, and checks every alert. The last one stops the database for more than 3 minutes and checks that no pod restarts. Together they take about 10 minutes. It leaves its test values deployed; `make deploy` restores the normal ones.
+- **Scaling test:** `make test-scaling` first proves that KEDA reads the checkpoints the consumer writes. It then builds a backlog, and checks that the partitions spread over several pods, that exactly the messages that were sent are stored, and that the consumer scales back to 1. A second test moves the partitions of the alerting consumer between pods, and checks every alert. The last one stops the database for more than 3 minutes and checks that no pod restarts. Two more tests stop it for the API, with pods that run and with one that starts during the outage. Before each test, both consumers must have caught up, so the order of the tests does not matter. Together they take about 12 minutes. It leaves its test values deployed; `make deploy` restores the normal ones.
 - **Shared consumer groups:** run `make cluster-down` before `make test-integration` or a local consumer. They would compete with the pods for the same partitions.
 - **KEDA version:** kind uses 2.21.0 and Azure will use 2.21.2. Azurite does not support the storage API version of newer KEDA releases yet, and 2.21.0 lacks security fixes. See [ADR 002](docs/architecture/adr-002-consumer-scaling-and-liveness.md).
 - **Emulator hosts:** `TELEMETRY_EMULATOR_HOST`, `TELEMETRY_AZURITE_HOST` and `TELEMETRY_POSTGRES_HOST` change the hosts in emulator mode. They accept only an IPv4 address or a lowercase name without dots, so that this mode, which trusts spoofable identities, cannot be pointed at an Azure service by name.
@@ -104,6 +131,7 @@ make down
 - [ADR 002: Consumer scaling and liveness](docs/architecture/adr-002-consumer-scaling-and-liveness.md)
 - [ADR 003: Storage and dead letters](docs/architecture/adr-003-storage-and-dead-letters.md)
 - [ADR 004: Alerting](docs/architecture/adr-004-alerting.md)
+- [ADR 005: Read-only API](docs/architecture/adr-005-api.md)
 
 ## Goals
 

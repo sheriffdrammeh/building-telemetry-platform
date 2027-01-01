@@ -22,6 +22,10 @@ from telemetry_pipeline.settings import (
 )
 
 SUPERUSER = "postgres"
+# (2 pods + 1 new + 1 stopping) x 3 connections: 2 for requests and 1 to refresh the
+# cached lists. The API can then never take the connections that the consumers need.
+# ADR 005 has the whole calculation.
+CONNECTION_LIMITS = {DatabaseRole.API: 12}
 
 
 def create_roles(connection: psycopg.Connection) -> None:
@@ -36,6 +40,11 @@ def create_roles(connection: psycopg.Connection) -> None:
         # cannot log it.
         password = read_password(database_settings(IdentityMode.EMULATOR, role, {}))
         connection.pgconn.change_password(role.value.encode(), password.encode())
+        connection.execute(
+            sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(
+                name, sql.Literal(CONNECTION_LIMITS.get(role, -1))
+            )
+        )
 
     database, schema = sql.Identifier(POSTGRES_DATABASE), sql.Identifier(SCHEMA)
     # By default everyone may connect and create temporary tables.

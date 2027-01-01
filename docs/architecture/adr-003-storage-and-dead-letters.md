@@ -86,9 +86,10 @@ Numbered SQL files and a small runner. Alembic would add SQLAlchemy, which nothi
 | `telemetry_consumer` | Select and insert measurements. Insert dead letters, but read only the columns that identify them |
 | `telemetry_replay` | Select dead letters. Select and insert measurements and replay attempts |
 | `telemetry_alerting` | Only the alert tables. See [ADR 004](adr-004-alerting.md) |
+| `telemetry_api` | Select measurements, alert transitions and part of the alert state. See [ADR 005](adr-005-api.md) |
 
 - Nobody except the owner can delete. Only `telemetry_alerting` can update, and only its two state tables. PostgreSQL lets every role create temporary tables by default, and that is revoked too.
-- `make up` generates the passwords into `.secrets/postgres/`. Programs get the path of a file, never a password in an environment variable. Only the passwords of the two consumers enter the kind cluster, each in its own Secret.
+- `make up` generates the passwords into `.secrets/postgres/`. Programs get the path of a file, never a password in an environment variable. Only the passwords of the two consumers and the API enter the kind cluster, each in its own Secret.
 - libpq's own variable `PGHOSTADDR` would override the checked host, so emulator mode refuses to start when it is set.
 - **Azure pass:** Microsoft Entra authentication with Workload Identity replaces the passwords, with `sslmode=verify-full`.
 
@@ -96,16 +97,26 @@ Numbered SQL files and a small runner. Alembic would add SQLAlchemy, which nothi
 
 500 devices that send every 10 seconds give 500 × 8,640 = 4.32 million rows per day, and 129.6 million per 30 days.
 
-Measured with `make test-scaling`, as the growth caused by 40,000 rows from 200 devices:
+Measured with `make benchmark` ([ADR 005](adr-005-api.md)) on 14.4 million rows:
 
-| Part | Bytes per row | Estimated before | Per 30 days |
+| Part | Bytes per row | First measured | Per 30 days |
 |---|---|---|---|
-| Table | 109.6 | 109 | 14.2 GB |
-| Primary key | 84.2 | 58–78 | 10.9 GB |
-| Index `(device_id, measured_at)` | 48.7 | 40–54 | 6.3 GB |
-| **Total** | **242.5** | 207–241 | **31.4 GB** |
+| Table | 109.2 | 109.6 | 14.2 GB |
+| Primary key | 105.8 | 84.2 | 13.7 GB |
+| History index, `(device_id, measured_at)` | 72.5 | 48.7 | 9.4 GB |
+| **Total, as designed in this ADR** | **287.5** | **242.5** | **37.3 GB** |
+| `sequence_number` added to the history index | +16.6 | – | +2.2 GB |
+| **Total today** | **304.1** | – | **39.4 GB** |
 
-90 days take about 94 GB, plus room for the write-ahead log. The primary key is larger than estimated. 40,000 rows only roughly predict 100 million: how full the index pages are depends on the number of rows per device and boot, so measure again with real data.
+**Why the first number was too low.** It was the growth caused by only 40,000 rows, 200 per device, in `make test-scaling`. The table grows evenly, so its size was right. The indexes do not:
+
+- They are sorted by device, so new entries arrive in 500 places in the middle, not at the end. When a page there is full, PostgreSQL splits it into two halves. The device only continues in the second one, and the first stays half empty forever.
+- With millions of rows, nearly all pages are such halves. Measured with `pgstattuple`, they are 51 to 52 % full.
+- 200 rows per device do not even fill one index page. Most of the new entries went into free space that was already there, and that space did not count as growth.
+
+The additional column is needed for devices whose clock stands still. ADR 005 explains why, and why the inserts are not slower.
+
+**90 days take about 118 GB, or 110 GiB,** plus the write-ahead log.
 
 ### Retention
 
@@ -117,26 +128,37 @@ From Azure's [retail price API](https://prices.azure.com/api/retail/prices) on 2
 
 | Scenario | Storage | Compute | Total |
 |---|---|---|---|
-| **Proof of concept:** 32 GiB | 4.38 | B1ms 14.53 | **18.91** |
-| Proof of concept with more memory | 4.38 | B2s 29.05 | 33.43 |
-| **500 devices all the time, 90 days:** 128 GiB | 17.52 | B2s 29.05 | **46.57** |
-| The same with dedicated CPUs | 17.52 | D2ds_v5 136.51 | 154.03 |
+| **Proof of concept at its planned scale,** 500 devices and 90 days: 256 GiB | 35.05 | B1ms 14.53 | **49.58** |
+| The same with more memory | 35.05 | B2s 29.05 | 64.10 |
+| The same with dedicated CPUs | 35.05 | D2ds_v5 136.51 | 171.56 |
+| At most 84 days of continuous operation: 128 GiB | 17.52 | B1ms 14.53 | 32.05 |
 
-**Start with the proof of concept.** In Azure, the simulator only runs during tests, so the volume for 90 days never arises. Start with a 32 GiB disk, and grow it only when measurements show the need: storage can grow, but never shrink. The volumes above are for continuous operation, and 32 GiB holds about a month of that.
+**500 devices need a disk of 256 GiB for 90 days.** The disk must stay below 80 %, because Azure makes the server [read-only](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-storage) at 95 %, or when less than 5 GiB are free. The room in between must hold the write-ahead log, which grows when a checkpoint or a replica is slow, and the rows that a large delete leaves behind until vacuum has removed them.
+
+| Disk | Full with the 110 GiB of 90 days | 80 % after | Storage per month |
+|---|---|---|---|
+| 32 GiB | Too small: read-only after about 22 days | – | 4.38 |
+| 128 GiB | 86 %: too little room | 84 days | 17.52 |
+| **256 GiB** | **43 %** | 167 days | **35.05** |
+
+**Before that scale is reached,** in this order:
+
+1. **Partitioning at 100 GB,** after about 76 days, so that old data is removed by dropping a partition instead of by a large delete.
+2. **An alert at 80 % disk usage.** On a disk of 128 GiB it comes after about 84 days, and the answer is 256 GiB. Storage can grow, but never shrink, so a smaller disk is fine to start with.
+
+As long as the simulator only runs during tests, neither is reached. Continuous operation must not start without both.
 
 ### Partitioning
 
-Not now. Each device appends to its own part of the indexes, so inserts touch few pages, however large the table gets. Partition when the table and its indexes exceed **100 GB**, about 410 million rows, or when the daily delete takes more than an hour. 500 devices stay just below that with 90 days of data, and 1,000 devices pass it after about 48 days.
+Not now, but before continuous operation with 500 devices. Each device appends to its own part of the indexes, so inserts touch few pages, however large the table gets. Partition when the table and its indexes exceed **100 GB**, about 330 million rows, or when the daily delete takes more than an hour. 500 devices reach that after about 76 days, and 1,000 devices after about 38.
 
 A unique constraint on a partitioned table must include the partition key. With `measured_at` in the key, a conflict in `measured_at` itself would go unnoticed. The move therefore needs a separate table `message_keys`, not partitioned by time, with the same primary key as today. Step 1 inserts there, and only new keys go to the partitioned table.
 
 ## Reading
 
-- **History of one device:** a range of the index `(device_id, measured_at)`.
+- **History of one device:** a range of the index `(device_id, measured_at, sequence_number)`. The last column gives rows with the same time an order.
 - **Latest value of one device:** the same index, read backwards, which stops at the first row.
-- **Latest value of every device:** the lookup above for each device, which needs a list of devices. `SELECT DISTINCT device_id` over 100 million rows is slow, because it reads every entry. Two options, to be measured in the API pass:
-  - PostgreSQL 18's **B-tree skip scan**, which can use this index for a condition on `measured_at` without one on `device_id`. Whether it helps to list the devices must be shown by the query plan.
-  - A **`devices` table**. It is small and exact, but something has to maintain it, and the consumer may not update rows.
+- **Latest value of every device:** the lookup above for each device, which needs a list of devices. `SELECT DISTINCT device_id` over 100 million rows is slow, because it reads every entry. The API uses a recursive query that jumps from one device to the next in the same index. PostgreSQL 18's B-tree skip scan and a `devices` table were rejected. [ADR 005](adr-005-api.md) has the measurements.
 
 ## Consequences
 
